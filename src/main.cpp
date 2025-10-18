@@ -3,86 +3,75 @@
 #include <iostream>
 #include <string>
 #include <vector>
-#include <map>
 
+// ... (const 变量不变, 确认 MODEL_PATH 指向正确的 .om) ...
 const int MODEL_INPUT_WIDTH = 640;
 const int MODEL_INPUT_HEIGHT = 640;
+const std::string TEST_IMAGE_PATH = "../data/images/zebra.jpg"; // 使用斑马图
+const std::string MODEL_PATH = "../models/yolox_s.om"; // 确认是单输出模型
+const std::string OUTPUT_IMAGE_PATH = "../detection_result.jpg";
 
-const std::string TEST_IMAGE_PATH = "../data/images/test.jpg";
-const std::string MODEL_PATH = "../models/yolox_s.om";
+// [修改] draw_detections (可选：只显示类别)
+void draw_detections(cv::Mat& image,
+                     const std::vector<Detection>& detections,
+                     const std::vector<std::string>& class_names) {
+    for (const auto& det : detections) {
+        cv::Scalar color(rand() % 256, rand() % 256, rand() % 256);
+        cv::rectangle(image, det.box, color, 2);
+
+        std::string label = "Unknown";
+        if (det.class_id >= 0 && det.class_id < class_names.size()) {
+            label = class_names[det.class_id];
+        }
+        // label += ": " + cv::format("%.2f", det.score); // 暂时移除分数显示
+
+        int baseline;
+        cv::Size label_size = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
+        cv::rectangle(image, cv::Point(det.box.x, det.box.y - label_size.height - baseline),
+                      cv::Point(det.box.x + label_size.width, det.box.y), color, cv::FILLED);
+        cv::putText(image, label, cv::Point(det.box.x, det.box.y - baseline),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
+    }
+}
+
 
 int main() {
-    std::cout << "--- Testing YOLOX Inference (Multi-Output) ---" << std::endl;
+    std::cout << "--- Testing YOLOX (Mimicking Provided Code) ---" << std::endl; // 修改标题
 
-    // 1. 初始化检测器
     YoloxDetector detector(MODEL_INPUT_WIDTH, MODEL_INPUT_HEIGHT);
 
-    // 2. 加载 .om 模型
     std::cout << "Loading model: " << MODEL_PATH << std::endl;
-    if (!detector.init(MODEL_PATH)) {
-        std::cerr << "Error: Failed to initialize detector." << std::endl;
-        return -1;
-    }
-    std::cout << "Detector initialized successfully." << std::endl;
+    if (!detector.init(MODEL_PATH)) { /* ... error handling ... */ return -1; }
 
-    // 3. 加载测试图像
     cv::Mat original_image = cv::imread(TEST_IMAGE_PATH);
-    if (original_image.empty()) {
-        std::cerr << "Error: Failed to load image at " << TEST_IMAGE_PATH << std::endl;
-        return -1;
-    }
+    if (original_image.empty()) { /* ... error handling ... */ return -1; }
+    cv::Size original_size = original_image.size();
 
     try {
-        // 4. 执行预处理
-        PreprocessResult result = detector.preprocess(original_image);
-        
-        // 5. 执行推理
-        ModelOutput raw_outputs; // map<size_t, vector<float>>
+        // 1. 预处理 (只做 Letterbox)
+        PreprocessResult prep_result = detector.preprocess(original_image);
+
+        // 2. 推理 (传递 CV_8UC3 HWC)
+        ModelOutput raw_output;
         std::cout << "Running inference..." << std::endl;
-        bool success = detector.inference(result, raw_outputs);
+        if (!detector.inference(prep_result, raw_output)) { /* ... error handling ... */ return -1; }
 
-        if (success) {
-            std::cout << "--- Inference Test PASSED ---" << std::endl;
-            std::cout << "Received " << raw_outputs.size() << " outputs." << std::endl;
+        // 3. 后处理 (无 Sigmoid, 模仿 object_detector.cpp)
+        std::cout << "Running postprocessing (NO SIGMOID)..." << std::endl;
+        std::vector<Detection> detections = detector.postprocess(raw_output, prep_result, original_size);
 
-            // 根据你的截图 (1*85*...)
-            size_t expected_size_0 = 1 * 85 * 80 * 80; // 544000
-            size_t expected_size_1 = 1 * 85 * 40 * 40; // 136000
-            size_t expected_size_2 = 1 * 85 * 20 * 20; // 34000
-            
-            size_t total_size = 0;
+        std::cout << "--- Pipeline Test Finished ---" << std::endl;
+        std::cout << "Total final detections found: " << detections.size() << std::endl;
 
-            for (const auto& pair : raw_outputs) {
-                size_t index = pair.first;
-                size_t size = pair.second.size();
-                total_size += size;
-                std::cout << "Output[" << index << "]: float count = " << size << std::endl;
-
-                if (index == 0) {
-                    std::cout << "  (Expected " << expected_size_0 << "): " 
-                              << (size == expected_size_0 ? "MATCH" : "MISMATCH") << std::endl;
-                } else if (index == 1) {
-                    std::cout << "  (Expected " << expected_size_1 << "): "
-                              << (size == expected_size_1 ? "MATCH" : "MISMATCH") << std::endl;
-                } else if (index == 2) {
-                    std::cout << "  (Expected " << expected_size_2 << "): "
-                              << (size == expected_size_2 ? "MATCH" : "MISMATCH") << std::endl;
-                }
-            }
-            
-            size_t expected_total = expected_size_0 + expected_size_1 + expected_size_2; // 714000
-            std::cout << "Total float count: " << total_size 
-                      << " (Expected: " << expected_total << ")" << std::endl;
-
+        // 4. 绘制和保存
+        draw_detections(original_image, detections, detector.get_class_names());
+        if (cv::imwrite(OUTPUT_IMAGE_PATH, original_image)) {
+            std::cout << "Successfully saved detection result to: " << OUTPUT_IMAGE_PATH << std::endl;
         } else {
-            std::cerr << "Error: Inference failed." << std::endl;
-            std::cout << "--- Inference Test FAILED ---" << std::endl;
+             std::cerr << "Error: Failed to save result image." << std::endl;
         }
 
-    } catch (const std::exception& e) {
-        std::cerr << "An error occurred: " << e.what() << std::endl;
-        return -1;
-    }
+    } catch (const std::exception& e) { /* ... error handling ... */ return -1; }
 
     return 0;
 }
