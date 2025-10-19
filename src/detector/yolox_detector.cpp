@@ -1,307 +1,622 @@
 #include "detector/yolox_detector.h"
-#include <iostream>
-#include <cmath>      // for exp
-#include <algorithm>  // for std::min, std::max, std::sort
-#include <numeric>    // for std::iota
-#include <set>        // for std::set
-#include <opencv2/dnn.hpp> // for NMSBoxes
+#include <opencv2/imgproc.hpp>
 #include <vector>
-
-// clamp 函数 (来自 object_detector.cpp)
-inline static int clamp(float val, int min, int max) {
-    return val > min ? (val < max ? val : max) : min;
-}
+#include <cstddef> // 包含 <cstddef>
+#include <algorithm> // 包含 std::max_element, std::sort, std::max, std::min
+#include <cmath> // 包含 std::exp, std::fmax, std::fmin
+#include <set> // 包含 std::set
 
 // 构造函数
-YoloxDetector::YoloxDetector(int model_width, int model_height)
-    : model_width_(model_width), model_height_(model_height) {
-    std::cout << "YoloxDetector initialized with model size: "
+YoloxDetector::YoloxDetector(int model_width, int model_height, float conf_thresh, float nms_thresh)
+    : model_width_(model_width),
+      model_height_(model_height),
+      conf_thresh_(conf_thresh),
+      nms_thresh_(nms_thresh) {
+    std::cout << "YoloxDetector: 初始化检测器，模型输入尺寸为 "
               << model_width_ << "x" << model_height_ << std::endl;
-    // [移除] nchw_buffer_ 的 resize
-
-    // 初始化 COCO 类别名称 (来自 res_sender.cpp)
-    g_classes = {
-        "person", "bicycle", "car", "motorbike", "aeroplane", "bus", "train", "truck", "boat", "traffic light",
-        "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant",
-        "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite",
-        "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife",
-        "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "sofa",
-        "pottedplant", "bed", "diningtable", "toilet", "tvmonitor", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave",
-        "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush"
-    };
-    num_classes_ = g_classes.size();
 }
 
-// init (使用 Getter 的版本，与之前一致)
-bool YoloxDetector::init(const std::string& model_path) {
-    try {
-        runner_ = std::make_unique<AscendRunner>(model_path, 0);
-        if (!runner_ || !runner_->is_inited()) { /* ... error handling ... */ return false; }
+// 析构函数
+YoloxDetector::~YoloxDetector() {
+    this->unload_model();
+    std::cout << "YoloxDetector: 析构并释放资源" << std::endl;
+}
 
-        size_t num_inputs = runner_->get_num_model_inputs();
-        size_t num_outputs = runner_->get_num_model_outputs();
-         if (num_inputs != 1 || num_outputs != 1) { /* ... error handling ... */ return false; }
 
-        // [注意] 输入尺寸验证可能需要调整，取决于 AscendRunner 如何报告 HWC 输入
-        size_t expected_input_size = model_width_ * model_height_ * 3; // CV_8UC3 HWC
-        size_t actual_input_size = runner_->get_model_input_size_bytes(0);
-        if (actual_input_size != 0 && actual_input_size != expected_input_size) {
-            std::cerr << "Warning: Model input size mismatch. Expected " << expected_input_size << " (U8 HWC?)"
-                      << ", got " << actual_input_size << ". Continuing, check Runner/AIPP." << std::endl;
+/**
+ * @brief 初始化Ascend推理引擎
+ */
+bool YoloxDetector::init(const std::string& om_model_path, int device_id) {
+    std::cout << "YoloxDetector: 开始初始化Ascend资源..." << std::endl;
+    device_id_ = device_id;
+
+    // 1. 设置设备
+    ACL_CHECK(aclrtSetDevice(device_id_), "设置Device失败");
+    ACL_CHECK(aclrtCreateContext(&context_, device_id_), "创建Context失败");
+    ACL_CHECK(aclrtSetCurrentContext(context_), "设置Current Context失败");
+    ACL_CHECK(aclrtCreateStream(&stream_), "创建Stream失败");
+
+    // 2. 加载模型
+    ACL_CHECK(aclmdlLoadFromFile(om_model_path.c_str(), &model_id_), "加载OM模型失败");
+
+    // 3. 获取模型描述
+    model_desc_ = aclmdlCreateDesc();
+    ACL_CHECK(aclmdlGetDesc(model_desc_, model_id_), "获取模型描述失败");
+
+    // 4. 获取输入信息
+    size_t input_num = aclmdlGetNumInputs(model_desc_);
+    if (input_num != 1) {
+        std::cerr << "错误：模型输入数量不为1 (实际为 " << input_num << ")" << std::endl;
+        return false;
+    }
+    std::cout << "模型输入数量: " << input_num << std::endl;
+    input_buffer_size_ = aclmdlGetInputSizeByIndex(model_desc_, 0);
+    std::cout << "模型输入Buffer大小: " << input_buffer_size_ << " 字节" << std::endl;
+
+    // 验证模型输入大小是否匹配 NCHW float32
+    size_t expected_nchw_size = 1 * 3 * model_height_ * model_width_ * sizeof(float);
+    if (input_buffer_size_ != expected_nchw_size) {
+        std::cerr << "警告: 模型期望输入大小 (" << input_buffer_size_
+                  << ") 与 NCHW float32 格式计算的大小 (" << expected_nchw_size
+                  << ") 不匹配。如果模型不是NCHW float32输入，后续转换可能出错。" << std::endl;
+    }
+
+
+    // 5. 分配输入内存 (Device侧)
+    ACL_CHECK(aclrtMalloc(&input_buffer_, input_buffer_size_, ACL_MEM_MALLOC_HUGE_FIRST), "分配设备输入内存失败");
+
+    // 6. 获取输出信息
+    size_t output_num = aclmdlGetNumOutputs(model_desc_);
+    std::cout << "模型输出数量: " << output_num << std::endl;
+    output_buffers_.resize(output_num);
+
+    // 检查输出数量是否与 strides 匹配
+    if (output_num != strides_.size()) {
+        std::cerr << "错误: 模型输出数量 (" << output_num << ") 与 strides 数量 (" << strides_.size() << ") 不匹配" << std::endl;
+        return false;
+    }
+
+    for (size_t i = 0; i < output_num; ++i) {
+        auto& out = output_buffers_[i];
+        out.size = aclmdlGetOutputSizeByIndex(model_desc_, i);
+        std::cout << "  输出 " << i << " Buffer大小: " << out.size << " 字节" << std::endl;
+
+        // 验证输出大小 (NCHW format: [1, 85, H, W])
+        int grid_h = model_height_ / strides_[i];
+        int grid_w = model_width_ / strides_[i];
+        size_t expected_size = 1 * num_outputs_per_anchor_ * grid_h * grid_w * sizeof(float);
+
+        if (out.size != expected_size) {
+            std::cerr << "错误: 输出 " << i << " 大小 (" << out.size
+                      << ") 与预期 NCHW 大小 (" << expected_size << ") 不匹配" << std::endl;
+            return false;
         }
 
-        size_t expected_output_floats = 8400 * (5 + num_classes_);
-        size_t expected_output_size = expected_output_floats * sizeof(float);
-        if (runner_->get_output_size() != expected_output_size) { /* ... error handling ... */ return false; }
+        // 7. 分配输出内存 (Device侧 和 Host侧 Pinned Memory)
+        ACL_CHECK(aclrtMalloc(&out.device_buffer, out.size, ACL_MEM_MALLOC_HUGE_FIRST), "分配设备输出内存失败");
+        ACL_CHECK(aclrtMallocHost(&out.host_buffer, out.size), "分配主机输出内存失败");
+    }
 
-        return true;
-    } catch (const std::exception& e) { /* ... error handling ... */ return false; }
+    // 8. 创建 *空* 的 Datasets
+    input_dataset_ = aclmdlCreateDataset();
+    output_dataset_ = aclmdlCreateDataset();
+    if (!input_dataset_ || !output_dataset_) {
+        std::cerr << "创建 Datasets 失败" << std::endl;
+        return false;
+    }
+
+    is_initialized_ = true;
+    std::cout << "YoloxDetector: Ascend资源初始化成功" << std::endl;
+    return true;
 }
 
-// [修改] preprocess (模仿 image_preprocess.cpp)
-PreprocessResult YoloxDetector::preprocess(const cv::Mat& bgr_image) {
-    if (bgr_image.empty()) {
-        throw std::runtime_error("Input image is empty.");
+/**
+ * @brief 释放所有Ascend资源
+ */
+void YoloxDetector::unload_model() {
+    if (!is_initialized_) {
+        return;
     }
-    cv::Mat rgb_img;
-    cv::cvtColor(bgr_image, rgb_img, cv::COLOR_BGR2RGB); // BGR -> RGB
 
-    int img_width = bgr_image.cols;
-    int img_height = bgr_image.rows;
+    std::cout << "YoloxDetector: 开始释放Ascend资源..." << std::endl;
 
-    // 如果尺寸已匹配，提前返回 (来自 image_preprocess.cpp 的优化)
+    // 1. 释放输入
+    if (input_buffer_ != nullptr) {
+        aclrtFree(input_buffer_);
+        input_buffer_ = nullptr;
+    }
+
+    if (input_dataset_ != nullptr) {
+        size_t num_buffers = aclmdlGetDatasetNumBuffers(input_dataset_);
+        for (size_t i = 0; i < num_buffers; ++i) {
+            auto data_buf = aclmdlGetDatasetBuffer(input_dataset_, num_buffers - 1 - i);
+            aclDestroyDataBuffer(data_buf);
+        }
+        aclmdlDestroyDataset(input_dataset_);
+        input_dataset_ = nullptr;
+    }
+
+
+    // 2. 释放输出
+    for (size_t i = 0; i < output_buffers_.size(); ++i) {
+        if (output_buffers_[i].device_buffer != nullptr) {
+            aclrtFree(output_buffers_[i].device_buffer);
+        }
+        if (output_buffers_[i].host_buffer != nullptr) {
+            aclrtFreeHost(output_buffers_[i].host_buffer);
+        }
+    }
+    output_buffers_.clear();
+
+    if (output_dataset_ != nullptr) {
+        size_t num_buffers = aclmdlGetDatasetNumBuffers(output_dataset_);
+        for (size_t i = 0; i < num_buffers; ++i) {
+            auto data_buf = aclmdlGetDatasetBuffer(output_dataset_, num_buffers - 1 - i);
+            aclDestroyDataBuffer(data_buf);
+        }
+        aclmdlDestroyDataset(output_dataset_);
+        output_dataset_ = nullptr;
+    }
+
+
+    // 3. 卸载模型
+    if (model_id_ != 0) {
+        aclmdlUnload(model_id_);
+    }
+    if (model_desc_ != nullptr) {
+        aclmdlDestroyDesc(model_desc_);
+        model_desc_ = nullptr;
+    }
+
+    // 4. 释放Context, Stream, Device
+    if (stream_ != nullptr) {
+        aclrtDestroyStream(stream_);
+    }
+    if (context_ != nullptr) {
+        aclrtDestroyContext(context_);
+    }
+
+    is_initialized_ = false;
+    std::cout << "YoloxDetector: Ascend资源释放完毕" << std::endl;
+}
+
+
+// --- 预处理函数 (*** 重新加入归一化和标准化 ***) ---
+PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
+    cv::Mat img;
+    // Step 1 & 3: 读取图像 (BGR) 并转换为 RGB
+    cv::cvtColor(original_image, img, cv::COLOR_BGR2RGB);
+
+    int img_width = original_image.cols;
+    int img_height = original_image.rows;
+
+    PreprocessData result;
+    result.original_width = img_width;
+    result.original_height = img_height;
+
+    // 定义 ImageNet 均值和标准差 (RGB顺序)
+    cv::Scalar mean = cv::Scalar(0.485, 0.456, 0.406);
+    cv::Scalar std_dev = cv::Scalar(0.229, 0.224, 0.225);
+
+    cv::Mat processed_float_img; // 用于存放最终的 float32 HWC 图像
+
     if (img_width == model_width_ && img_height == model_height_) {
-         std::cout << "Letterbox processing: Input size matches model size. Skipping resize/pad." << std::endl;
-         PreprocessResult result;
-         result.processed_image = rgb_img; // 直接返回 RGB HWC 图像
-         result.scale = 1.0f;
-         result.x_offset = 0;
-         result.y_offset = 0;
-         return result;
+        // --- 情况一：尺寸匹配 ---
+        // Step 4: 转 Float32, 除以 255, 减均值, 除以标准差
+        cv::Mat temp_float;
+        img.convertTo(temp_float, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
+        cv::subtract(temp_float, mean, temp_float);      // 减均值 (每个通道)
+        cv::divide(temp_float, std_dev, processed_float_img); // 除以标准差 (每个通道)
+
+        result.scale = 1.0f;
+        result.x_offset = 0;
+        result.y_offset = 0;
+    } else {
+        // --- 情况二：尺寸不匹配，执行 Letterbox ---
+        // Step 2: Letterbox
+        float scale = std::min(static_cast<float>(model_width_) / img_width,
+                               static_cast<float>(model_height_) / img_height);
+        result.scale = scale;
+
+        int new_w = static_cast<int>(img_width * scale);
+        int new_h = static_cast<int>(img_height * scale);
+
+        cv::Mat resized_img;
+        cv::resize(img, resized_img, cv::Size(new_w, new_h)); // img 是 RGB CV_8UC3
+
+        cv::Mat letterbox_img = cv::Mat(model_height_, model_width_, CV_8UC3, cv::Scalar(114, 114, 114)); // 注意这里还是 uint8
+        result.x_offset = (model_width_ - new_w) / 2;
+        result.y_offset = (model_height_ - new_h) / 2;
+        resized_img.copyTo(letterbox_img(cv::Rect(result.x_offset, result.y_offset, new_w, new_h)));
+
+        // Step 4: 转 Float32, 除以 255, 减均值, 除以标准差
+        cv::Mat temp_float;
+        letterbox_img.convertTo(temp_float, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
+        cv::subtract(temp_float, mean, temp_float);                 // 减均值
+        cv::divide(temp_float, std_dev, processed_float_img);    // 除以标准差
     }
 
+    // Step 5 (部分): 格式仍为 HWC (由 cv::Mat 隐式表示)
+    result.processed_image = processed_float_img; // 存储最终处理结果 (float32 HWC)
 
-    // Letterbox 逻辑 (与 image_preprocess.cpp 完全一致)
-    float scale = std::min(static_cast<float>(model_width_) / img_width,
-                         static_cast<float>(model_height_) / img_height);
-    int new_w = static_cast<int>(img_width * scale);
-    int new_h = static_cast<int>(img_height * scale);
-    cv::Mat resized_img;
-    cv::resize(rgb_img, resized_img, cv::Size(new_w, new_h));
-    cv::Mat letterbox_img(model_height_, model_width_, CV_8UC3, cv::Scalar(114, 114, 114)); // 注意类型是 CV_8UC3
-    int x_offset = (model_width_ - new_w) / 2;
-    int y_offset = (model_height_ - new_h) / 2;
-    resized_img.copyTo(letterbox_img(cv::Rect(x_offset, y_offset, new_w, new_h)));
-
-    std::cout << "Letterbox processing: Original(" << img_width << "x" << img_height
-              << ") -> Scaled(" << new_w << "x" << new_h
-              << ") -> Padded(" << model_width_ << "x" << model_height_ << ")" << std::endl;
-
-    PreprocessResult result;
-    result.processed_image = letterbox_img; // 返回 CV_8UC3 RGB HWC
-    result.scale = scale;
-    result.x_offset = x_offset;
-    result.y_offset = y_offset;
     return result;
 }
 
-// [移除] convert_to_nchw 函数
-// void YoloxDetector::convert_to_nchw(...) { ... }
 
-// [修改] inference (直接传递 CV_8UC3 HWC 数据)
-bool YoloxDetector::inference(const PreprocessResult& input, ModelOutput& raw_output) {
-    if (!runner_ || !runner_->is_inited()) {
-        std::cerr << "Error: Runner is not initialized. Call init() first." << std::endl;
+/**
+ * @brief 执行Ascend推理 (*** 包含 HWC -> NCHW 转换 ***)
+ */
+bool YoloxDetector::inference(const PreprocessData& preproc_data) {
+
+    // --- 0. 准备 HWC -> NCHW 转换 ---
+    const cv::Mat& hwc_image = preproc_data.processed_image; // 这是 CV_32FC3 (HWC), 已标准化
+    int height = hwc_image.rows;
+    int width = hwc_image.cols;
+    int channels = hwc_image.channels(); // 应该是 3
+
+    if (channels != 3) {
+        std::cerr << "错误: 预处理图像通道数不是 3!" << std::endl;
         return false;
     }
 
-    // [修改] 直接获取 CV_8UC3 HWC 图像数据指针和大小
-    const cv::Mat& u8_hwc_img = input.processed_image;
-    if (!u8_hwc_img.isContinuous()) {
-         std::cerr << "Error: Input image data is not continuous." << std::endl;
-         // 可能需要克隆图像使其连续: u8_hwc_img = u8_hwc_img.clone();
-         return false;
-    }
-    const void* input_data_ptr = u8_hwc_img.data;
-    size_t input_size_bytes = u8_hwc_img.total() * u8_hwc_img.elemSize(); // height * width * 3 * sizeof(uchar)
+    // 计算 NCHW 数据大小 (N=1)
+    size_t nchw_data_size = 1 * channels * height * width * sizeof(float);
 
-    std::cout << "Pre-inference: Passing CV_8UC3 RGB HWC data directly to runner." << std::endl;
-    std::cout << "  Data pointer: " << input_data_ptr << ", Size: " << input_size_bytes << " bytes" << std::endl;
-
-
-    // [修改] 调用 runner_->run() 传递 U8 HWC 数据
-    // **关键假设:** AscendRunner::run 或其内部的 aclrtMemcpy / aclmdlExecute
-    //             能够正确处理 host 端的 CV_8UC3 HWC 输入数据。
-    //             这可能需要 AscendRunner 内部进行数据类型转换和布局转换，
-    //             或者依赖于模型转换时配置的 AIPP。
-    if (!runner_->run(input_data_ptr, input_size_bytes, raw_output)) {
-        std::cerr << "Error: AscendRunner::run() failed." << std::endl;
+    // 验证计算出的 NCHW 大小是否与模型期望的输入大小一致
+    if (nchw_data_size != input_buffer_size_) {
+        std::cerr << "错误: 计算得到的 NCHW 数据大小 (" << nchw_data_size
+                  << ") 与模型期望输入大小 (" << input_buffer_size_
+                  << ") 不匹配。请检查模型或预处理逻辑。" << std::endl;
         return false;
     }
 
-    std::cout << "[INFO] Inference successful. Output vector size: " << raw_output.size() << std::endl;
+    // 在 Host 端分配 NCHW 缓冲区
+    float* nchw_buffer = new (std::nothrow) float[channels * height * width];
+    if (nchw_buffer == nullptr) {
+        std::cerr << "错误: 分配 NCHW host 缓冲区失败!" << std::endl;
+        return false;
+    }
+
+    // 手动执行 HWC 到 NCHW 的转换
+    int channel_plane_size = height * width;
+    for (int h = 0; h < height; ++h) {
+        for (int w = 0; w < width; ++w) {
+            for (int c = 0; c < channels; ++c) {
+                const float* hwc_pixel = hwc_image.ptr<float>(h, w);
+                nchw_buffer[c * channel_plane_size + h * width + w] = hwc_pixel[c];
+            }
+        }
+    }
+
+    // --- 1. H->D 内存拷贝 (拷贝转换后的 NCHW 数据) ---
+    auto ret = aclrtMemcpy(input_buffer_, input_buffer_size_,
+                           nchw_buffer, nchw_data_size, // 使用 NCHW buffer 和大小
+                           ACL_MEMCPY_HOST_TO_DEVICE);
+
+    // *** 转换完成后，立即释放 Host 端的 NCHW 临时缓冲区 ***
+    delete[] nchw_buffer;
+    nchw_buffer = nullptr; // 防止悬挂指针
+
+    if (ret != ACL_SUCCESS) {
+        std::cerr << "Host to Device (NCHW) 内存拷贝失败! ret=" << ret << std::endl;
+        return false;
+    }
+
+
+    // --- 2. 清空并重建 Datasets (逻辑不变) ---
+    size_t num_input_buffers = aclmdlGetDatasetNumBuffers(input_dataset_);
+    for (size_t i = 0; i < num_input_buffers; ++i) {
+        auto data_buf = aclmdlGetDatasetBuffer(input_dataset_, num_input_buffers - 1 - i);
+        aclDestroyDataBuffer(data_buf);
+    }
+
+    auto input_data_buf = aclCreateDataBuffer(input_buffer_, input_buffer_size_);
+    ret = aclmdlAddDatasetBuffer(input_dataset_, input_data_buf);
+    if (ret != ACL_SUCCESS) {
+        std::cerr << "添加 Input Buffer 到 Dataset 失败! ret=" << ret << std::endl;
+        return false;
+    }
+
+    size_t num_output_buffers = aclmdlGetDatasetNumBuffers(output_dataset_);
+    for (size_t i = 0; i < num_output_buffers; ++i) {
+        auto data_buf = aclmdlGetDatasetBuffer(output_dataset_, num_output_buffers - 1 - i);
+        aclDestroyDataBuffer(data_buf);
+    }
+
+    for (auto& out_buf : output_buffers_) {
+        auto output_data_buf = aclCreateDataBuffer(out_buf.device_buffer, out_buf.size);
+        ret = aclmdlAddDatasetBuffer(output_dataset_, output_data_buf);
+        if (ret != ACL_SUCCESS) {
+            std::cerr << "添加 Output Buffer 到 Dataset 失败! ret=" << ret << std::endl;
+            return false;
+        }
+    }
+
+    // --- 3. 执行推理 (逻辑不变) ---
+    ret = aclmdlExecute(model_id_, input_dataset_, output_dataset_);
+    if (ret != ACL_SUCCESS) {
+        std::cerr << "模型推理失败! ret=" << ret << std::endl;
+        return false;
+    }
+
+    // --- 4. D->H 内存拷贝 (逻辑不变) ---
+    for (auto& out_buf : output_buffers_) {
+        ret = aclrtMemcpy(out_buf.host_buffer, out_buf.size,
+                          out_buf.device_buffer, out_buf.size,
+                          ACL_MEMCPY_DEVICE_TO_HOST);
+        if (ret != ACL_SUCCESS) {
+            std::cerr << "Device to Host 内存拷贝失败! ret=" << ret << std::endl;
+            return false;
+        }
+    }
+
     return true;
 }
 
 
-// [修改] postprocess (模仿 object_detector.cpp, 无 sigmoid)
-std::vector<Detection> YoloxDetector::postprocess(
-    const ModelOutput& raw_output,
-    const PreprocessResult& prep_result,
-    const cv::Size& original_image_size)
-{
-    // 模仿 object_detector.cpp 的阈值
-    const float CONF_THRESHOLD = 0.3f;
-    const float NMS_THRESHOLD = 0.45f;
-    const int num_proposals = 8400;
-    const int num_channels = 5 + num_classes_;
+// --- 后处理辅助函数 (来自 object_detector.cpp) ---
+namespace { // 使用匿名命名空间限制函数作用域
 
-    if (raw_output.size() != num_proposals * num_channels) { /* ... error handling ... */ return {}; }
+    inline int clamp(float val, int min, int max) {
+        return val > min ? (val < max ? val : max) : min;
+    }
 
-    std::vector<cv::Rect> bboxes_640;
-    std::vector<float> scores_640; // 存储 logit 乘积
-    std::vector<int> class_ids_640;
+    // 快速排序 (来自 object_detector.cpp)
+    int quick_sort_indice_inverse(std::vector<float> &input, int left, int right, std::vector<int> &indices)
+    {
+        float key;
+        int key_index;
+        int low = left;
+        int high = right;
+        if (left < right)
+        {
+            key_index = indices[left];
+            key = input[left];
+            while (low < high)
+            {
+                while (low < high && input[high] <= key) { high--; }
+                input[low] = input[high];
+                indices[low] = indices[high];
+                while (low < high && input[low] >= key) { low++; }
+                input[high] = input[low];
+                indices[high] = indices[low];
+            }
+            input[low] = key;
+            indices[low] = key_index;
+            quick_sort_indice_inverse(input, left, low - 1, indices);
+            quick_sort_indice_inverse(input, low + 1, right, indices);
+        }
+        return low;
+    }
 
-    const std::vector<int> strides = {8, 16, 32};
-    const std::vector<cv::Size> grid_sizes = {
-        {model_width_ / 8, model_height_ / 8},
-        {model_width_ / 16, model_height_ / 16},
-        {model_width_ / 32, model_height_ / 32}
-    };
-    int proposal_offset = 0;
-    const float* data = raw_output.data();
+    // 计算重叠区域 (来自 object_detector.cpp)
+    float CalculateOverlap(float xmin0, float ymin0, float xmax0, float ymax0, float xmin1, float ymin1, float xmax1, float ymax1)
+    {
+        float w = std::fmax(0.f, std::fmin(xmax0, xmax1) - std::fmax(xmin0, xmin1) + 1.0f);
+        float h = std::fmax(0.f, std::fmin(ymax0, ymax1) - std::fmax(ymin0, ymin1) + 1.0f);
+        float i = w * h;
+        float u = (xmax0 - xmin0 + 1.0f) * (ymax0 - ymin0 + 1.0f) + (xmax1 - xmin1 + 1.0f) * (ymax1 - ymin1 + 1.0f) - i;
+        return u <= 0.f ? 0.f : (i / u);
+    }
 
-    std::cout << "\n--- Step 1: Decoding Loop (NO SIGMOID, Mimicking object_detector.cpp) ---" << std::endl;
-    for (size_t i = 0; i < strides.size(); ++i) {
-        int stride = strides[i];
-        int grid_w = grid_sizes[i].width;
-        int grid_h = grid_sizes[i].height;
+    // NMS 函数 (来自 object_detector.cpp)
+    int nms_filter(int validCount, std::vector<float> &outputLocations, std::vector<int>& classIds, std::vector<int> &order,
+                int filterId, float threshold)
+    {
+        for (int i = 0; i < validCount; ++i)
+        {
+            int n = order[i];
+            if (n == -1 || classIds[n] != filterId) { continue; }
 
-        for (int y = 0; y < grid_h; ++y) {
-            for (int x = 0; x < grid_w; ++x) {
-                // 指向当前提案的 85 个 logits
-                const float* proposal = data + proposal_offset * num_channels;
+            for (int j = i + 1; j < validCount; ++j)
+            {
+                int m = order[j];
+                if (m == -1 || classIds[m] != filterId) { continue; }
 
-                // 直接使用 logit (模仿 object_detector.cpp)
-                float obj_conf = proposal[4];
+                // outputLocations 存储的是 [x, y, w, h]
+                float xmin0 = outputLocations[n * 4 + 0];
+                float ymin0 = outputLocations[n * 4 + 1];
+                float xmax0 = xmin0 + outputLocations[n * 4 + 2];
+                float ymax0 = ymin0 + outputLocations[n * 4 + 3];
 
-                // 第一步阈值
-                if (obj_conf < CONF_THRESHOLD) {
-                    proposal_offset++;
-                    continue;
+                float xmin1 = outputLocations[m * 4 + 0];
+                float ymin1 = outputLocations[m * 4 + 1];
+                float xmax1 = xmin1 + outputLocations[m * 4 + 2];
+                float ymax1 = ymin1 + outputLocations[m * 4 + 3];
+
+                float iou = CalculateOverlap(xmin0, ymin0, xmax0, ymax0, xmin1, ymin1, xmax1, ymax1);
+
+                if (iou > threshold) { order[j] = -1; }
+            }
+        }
+        return 0;
+    }
+
+} // 匿名命名空间结束
+
+
+/**
+ * @brief 执行后处理 (*** 重写解码以适配 NCHW 输出 ***)
+ */
+std::vector<Detection> YoloxDetector::postprocess(const PreprocessData& preproc_data) {
+    std::cout << "YoloxDetector: 开始后处理 (NCHW 输出解码)..." << std::endl;
+
+    std::vector<float> filterBoxes;   // 存储解码后的 [x, y, w, h]
+    std::vector<float> objProbs;      // 存储解码后的最终分数
+    std::vector<int> classIds;        // 存储解码后的类别 ID
+    int validCount = 0;               // 有效框的数量
+
+    // --- 1. 解码 (*** 修正: 按照 NCHW [1, 85, H, W] 格式访问 ***) ---
+    for (size_t i = 0; i < output_buffers_.size(); ++i) { // 遍历三个输出头
+        auto& out = output_buffers_[i];
+        int stride = strides_[i];
+        int grid_h = model_height_ / stride;
+        int grid_w = model_width_ / stride;
+        int grid_plane_size = grid_h * grid_w; // H * W
+
+        float* data = static_cast<float*>(out.host_buffer); // 指向当前输出头的连续内存
+
+        // NCHW 内存布局: [c0plane, c1plane, ..., c84plane]
+        // 其中 c0plane = [h0w0, h0w1, ..., h(H-1)w(W-1)]
+        // c0-c3: box coords (cx_grid, cy_grid, w_grid, h_grid)
+        // c4: objectness score
+        // c5-c84: class scores
+
+        for (int h = 0; h < grid_h; ++h) {
+            for (int w = 0; w < grid_w; ++w) {
+                int grid_idx = h * grid_w + w; // 当前 grid 在 H*W 平面内的索引
+
+                // 获取 objectness score (channel 4)
+                float obj_score = data[4 * grid_plane_size + grid_idx];
+
+                if (obj_score < conf_thresh_) {
+                    continue; // 跳过目标置信度低的锚点
                 }
 
-                // "Max-Class" 逻辑 (logits)
-                const float* cls_scores_ptr = proposal + 5;
-                float max_cls_conf = -FLT_MAX; // 初始化为负无穷
-                int best_cls_id = -1;
+                // 获取类别分数 (channels 5 to 84) 并找到最大值
+                float max_class_score = 0.0f;
+                int max_class_id = -1;
                 for (int c = 0; c < num_classes_; ++c) {
-                    float cls_conf = cls_scores_ptr[c]; // 直接使用 logit
-                    if (cls_conf > max_cls_conf) {
-                        max_cls_conf = cls_conf;
-                        best_cls_id = c;
+                    float class_score = data[(5 + c) * grid_plane_size + grid_idx];
+                    if (class_score > max_class_score) {
+                        max_class_score = class_score;
+                        max_class_id = c;
                     }
                 }
 
-                // 第二步阈值
-                if (max_cls_conf < CONF_THRESHOLD) {
-                    proposal_offset++;
-                    continue;
+                float final_score = obj_score * max_class_score;
+                if (final_score < conf_thresh_) {
+                    continue; // 跳过最终置信度低的锚点
                 }
 
-                // 最终分数 = logit 乘积
-                float final_score = obj_conf * max_cls_conf;
-                // 注意：object_detector.cpp 似乎没有用 final_score 再做阈值判断
-                // 但保留原始判断逻辑可能更安全 (即使阈值可能不合适)
-                // if (final_score < CONF_THRESHOLD * CONF_THRESHOLD) { // 尝试调整
-                //     proposal_offset++;
-                //     continue;
-                // }
+                // 获取坐标 (channels 0 to 3)
+                float cx_grid = data[0 * grid_plane_size + grid_idx];
+                float cy_grid = data[1 * grid_plane_size + grid_idx];
+                float w_grid  = data[2 * grid_plane_size + grid_idx];
+                float h_grid  = data[3 * grid_plane_size + grid_idx];
 
-                // 坐标解码 (Logic A: +x/+y)
-                float box_cx = (proposal[0] + x) * stride;
-                float box_cy = (proposal[1] + y) * stride;
-                float box_w = std::exp(proposal[2]) * stride;
-                float box_h = std::exp(proposal[3]) * stride;
-                float x1 = box_cx - box_w / 2.0f;
-                float y1 = box_cy - box_h / 2.0f;
+                // 解码坐标 (与之前相同)
+                float cx = (cx_grid + w) * stride;
+                float cy = (cy_grid + h) * stride;
+                float box_w = std::exp(w_grid) * stride;
+                float box_h = std::exp(h_grid) * stride;
 
-                bboxes_640.push_back(cv::Rect(x1, y1, box_w, box_h));
-                scores_640.push_back(final_score); // 存储 logits 乘积
-                class_ids_640.push_back(best_cls_id);
+                float box_x = cx - box_w / 2.0f; // 左上角 x
+                float box_y = cy - box_h / 2.0f; // 左上角 y
 
-                proposal_offset++;
+                // 存储解码结果
+                objProbs.push_back(final_score);
+                classIds.push_back(max_class_id);
+                filterBoxes.push_back(box_x);
+                filterBoxes.push_back(box_y);
+                filterBoxes.push_back(box_w);
+                filterBoxes.push_back(box_h);
+                validCount++;
             }
         }
     }
+    std::cout << "解码完毕，共找到 " << validCount << " 个候选框。" << std::endl;
 
-    std::cout << "[Postprocess (NO SIGMOID)] Found " << bboxes_640.size() << " candidates before NMS." << std::endl;
-
-    // --- 2. Class-Aware NMS (模仿 object_detector.cpp, 基于 logit 乘积分数) ---
-    std::cout << "\n--- Step 2: Class-Aware NMS (Based on logit product scores) ---" << std::endl;
+    // --- 2. NMS (逻辑不变, 使用 object_detector.cpp 的辅助函数) ---
     std::vector<Detection> final_detections;
-    std::set<int> class_set(class_ids_640.begin(), class_ids_640.end());
-
-    for (int c : class_set) {
-        std::vector<cv::Rect> class_bboxes;
-        std::vector<float> class_scores; // 存储 logits 乘积
-        std::vector<int> original_indices;
-
-        for (int k = 0; k < bboxes_640.size(); ++k) {
-            if (class_ids_640[k] == c) {
-                class_bboxes.push_back(bboxes_640[k]);
-                class_scores.push_back(scores_640[k]);
-                original_indices.push_back(k);
-            }
-        }
-
-        std::vector<int> nms_results;
-        if (!class_bboxes.empty()) {
-             // NMS 阈值 CONF_THRESHOLD (0.3) 可能不适合 logits 乘积
-             cv::dnn::NMSBoxes(class_bboxes, class_scores, CONF_THRESHOLD, NMS_THRESHOLD, nms_results);
-        }
-        printf("  NMS for Class %d (%s): Found %zu candidates, kept %zu after NMS.\n",
-               c, (c>=0 && c<g_classes.size()? g_classes[c].c_str():"INVALID"),
-               class_bboxes.size(), nms_results.size());
-
-
-        for (int nms_index : nms_results) {
-             if (nms_index >= original_indices.size()) continue;
-            int original_index = original_indices[nms_index];
-             if (original_index >= bboxes_640.size()) continue;
-
-            Detection det;
-            const cv::Rect& box_640 = bboxes_640[original_index];
-
-            // --- 3. 坐标反算 (模仿 object_detector.cpp) ---
-            float x1_640 = box_640.x;
-            float y1_640 = box_640.y;
-            float x2_640 = box_640.x + box_640.width;
-            float y2_640 = box_640.y + box_640.height;
-
-            const float scale = prep_result.scale;
-            const int x_pad = prep_result.x_offset;
-            const int y_pad = prep_result.y_offset;
-
-            float x1_orig = (x1_640 - x_pad) / scale;
-            float y1_orig = (y1_640 - y_pad) / scale;
-            float x2_orig = (x2_640 - x_pad) / scale;
-            float y2_orig = (y2_640 - y_pad) / scale;
-
-            // 模仿 object_detector.cpp 的 clamp
-            det.box.x = clamp(x1_orig, 0, original_image_size.width);
-            det.box.y = clamp(y1_orig, 0, original_image_size.height);
-            det.box.width = clamp(x2_orig, 0, original_image_size.width) - det.box.x;
-            det.box.height = clamp(y2_orig, 0, original_image_size.height) - det.box.y;
-
-            // 存储 logit 乘积作为分数
-            det.score = scores_640[original_index];
-            det.class_id = class_ids_640[original_index];
-            final_detections.push_back(det);
-        }
+    if (validCount <= 0) {
+        return final_detections; // 返回空向量
     }
 
-    std::cout << "[Postprocess (NO SIGMOID)] Found " << final_detections.size() << " final detections after CLASS-AWARE NMS and coordinate transformation." << std::endl;
+    std::vector<int> indexArray;
+    for (int i = 0; i < validCount; ++i) {
+        indexArray.push_back(i);
+    }
+
+    // 按分数降序排序 objProbs，并同步更新 indexArray
+    quick_sort_indice_inverse(objProbs, 0, validCount - 1, indexArray);
+
+    // 获取所有唯一的类别 ID
+    std::set<int> class_set(std::begin(classIds), std::end(classIds));
+
+    // 对每个类别执行 NMS 过滤
+    for (auto c : class_set) {
+        nms_filter(validCount, filterBoxes, classIds, indexArray, c, nms_thresh_);
+    }
+
+    // --- 3. 结果整理与坐标反算 (逻辑不变, 使用 object_detector.cpp 的辅助函数) ---
+    int result_count = 0;
+    for (int i = 0; i < validCount; ++i) {
+        if (indexArray[i] == -1) {
+            continue; // 跳过被 NMS 抑制的框
+        }
+
+        int n = indexArray[i]; // 获取原始索引
+
+        // 从 filterBoxes 获取解码后的坐标 [x, y, w, h] (相对于 640x640 输入)
+        float x1 = filterBoxes[n * 4 + 0];
+        float y1 = filterBoxes[n * 4 + 1];
+        float w  = filterBoxes[n * 4 + 2];
+        float h  = filterBoxes[n * 4 + 3];
+        float x2 = x1 + w;
+        float y2 = y1 + h;
+
+        int id = classIds[n];
+        float score = objProbs[i]; // 使用排序后的分数
+
+        // 坐标反算 (与 object_detector.cpp 相同)
+        float final_x1 = (clamp(x1, 0, model_width_) - preproc_data.x_offset) / preproc_data.scale;
+        float final_y1 = (clamp(y1, 0, model_height_) - preproc_data.y_offset) / preproc_data.scale;
+        float final_x2 = (clamp(x2, 0, model_width_) - preproc_data.x_offset) / preproc_data.scale;
+        float final_y2 = (clamp(y2, 0, model_height_) - preproc_data.y_offset) / preproc_data.scale;
+
+        // 再次裁剪到原始图像边界
+        final_x1 = std::max(0.0f, std::min(final_x1, (float)preproc_data.original_width));
+        final_y1 = std::max(0.0f, std::min(final_y1, (float)preproc_data.original_height));
+        final_x2 = std::max(0.0f, std::min(final_x2, (float)preproc_data.original_width));
+        final_y2 = std::max(0.0f, std::min(final_y2, (float)preproc_data.original_height));
+
+        Detection det;
+        det.x1 = final_x1;
+        det.y1 = final_y1;
+        det.x2 = final_x2;
+        det.y2 = final_y2;
+        det.class_id = id;
+        det.score = score;
+        final_detections.push_back(det);
+        result_count++;
+
+        // 打印结果 (按要求)
+        std::cout << "  -> 检测结果 " << result_count << ": "
+                  << " BBox=[" << (int)det.x1 << ", " << (int)det.y1 << ", "
+                  << (int)det.x2 << ", " << (int)det.y2 << "]"
+                  << " ClassID=" << det.class_id
+                  << " Score=" << det.score << std::endl;
+    }
+    std::cout << "NMS 之后，最终保留 " << result_count << " 个框。" << std::endl;
 
     return final_detections;
+}
+
+
+/**
+ * @brief 执行检测的主函数
+ * @return std::vector<Detection> 检测到的目标框
+ */
+std::vector<Detection> YoloxDetector::detect(const cv::Mat& original_image) {
+    if (original_image.empty()) {
+        std::cerr << "YoloxDetector: 传入了空的图像" << std::endl;
+        return {};
+    }
+    if (!is_initialized_) {
+        std::cerr << "YoloxDetector: 未初始化，请先调用 .init()" << std::endl;
+        return {};
+    }
+
+    // --- 步骤 1: 图像预处理 (CPU) ---
+    PreprocessData preproc_data = this->preprocess(original_image);
+
+    // --- 步骤 2: Ascend 推理 (NPU) ---
+    if (!this->inference(preproc_data)) {
+        std::cerr << "YoloxDetector: 推理步骤失败" << std::endl;
+        return {};
+    }
+
+    // --- 步骤 3: 后处理 (CPU) ---
+    return this->postprocess(preproc_data);
 }

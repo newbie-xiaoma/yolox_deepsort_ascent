@@ -1,80 +1,118 @@
 #pragma once
 
 #include <opencv2/opencv.hpp>
-#include <vector>
 #include <memory>
+#include <vector>
 #include <string>
-#include "utils/ascend_runner.h" // 假设 AscendRunner 已改回单 I/O
+#include <iostream> // 用于日志
 
-// PreprocessResult (不变)
-struct PreprocessResult {
-    cv::Mat processed_image; // 输出 CV_8UC3 RGB HWC
-    float scale;
-    int x_offset;
-    int y_offset;
+// --- 必需的AscendCL头文件 ---
+#include "acl/acl.h"
+#include "acl/acl_mdl.h"
+
+// 日志和错误检查宏
+#define ACL_CHECK(op, error_msg) \
+    do { \
+        aclError ret = (op); \
+        if (ret != ACL_SUCCESS) { \
+            std::cerr << error_msg << " failed! ret=" << ret << std::endl; \
+            return false; \
+        } \
+    } while (0)
+
+/**
+ * @brief 存放预处理结果的结构体
+ */
+struct PreprocessData {
+    cv::Mat processed_image; // 经过letterbox处理后的图像 (已转为RGB)
+    float scale;             // 图像的缩放比例
+    int x_offset;            // 宽度方向的padding偏移量
+    int y_offset;            // 高度方向的padding偏移量
+    int original_width;      // 原始图像宽度
+    int original_height;     // 原始图像高度
 };
 
-// Detection (不变)
+/**
+ * @brief 存放模型单个输出的结构体
+ */
+struct ModelOutput {
+    void* device_buffer = nullptr; // 设备上的Buffer
+    void* host_buffer = nullptr;   // 主机上的Buffer (用于接收推理结果)
+    size_t size = 0;
+};
+
+/**
+ * @brief 存放单个检测结果的结构体 (*** 定义在这里 ***)
+ */
 struct Detection {
-    cv::Rect box;
-    float score; // 存储 logit 乘积 或 sigmoid 后的概率? (object_detector.cpp 存的是 logit 乘积)
+    float x1, y1, x2, y2, score;
     int class_id;
 };
 
-// ModelOutput (回到单 vector)
-using ModelOutput = std::vector<float>;
-
+/**
+ * @brief YOLOX 检测器类
+ */
 class YoloxDetector {
 public:
-    YoloxDetector(int model_width, int model_height);
-    ~YoloxDetector() = default;
-
-    bool init(const std::string& model_path);
+    /**
+     * @brief 构造函数 (*** 已更新 ***)
+     */
+    YoloxDetector(int model_width, int model_height, float conf_thresh = 0.25f, float nms_thresh = 0.45f);
+    ~YoloxDetector();
 
     /**
-     * @brief [修改] 预处理只执行 Letterbox (模仿 image_preprocess.cpp)
-     * @param bgr_image 原始 BGR 图像
-     * @return 包含 CV_8UC3 RGB HWC 图像和元数据的 PreprocessResult
+     * @brief 初始化Ascend推理引擎
      */
-    PreprocessResult preprocess(const cv::Mat& bgr_image);
+    bool init(const std::string& om_model_path, int device_id = 0);
 
     /**
-     * @brief [修改] 推理直接传递预处理结果 (假设 Runner 能处理)
-     * @param input 预处理结果 (包含 CV_8UC3 RGB HWC 图像)
-     * @param raw_output 用于接收模型原始输出的 vector (logits)
-     * @return true 如果推理成功
+     * @brief 执行检测的主函数 (*** 已更新 ***)
+     * @return std::vector<Detection> 检测到的目标框
      */
-    bool inference(const PreprocessResult& input, ModelOutput& raw_output);
+    std::vector<Detection> detect(const cv::Mat& original_image);
 
-    /**
-     * @brief [修改] 后处理模仿 object_detector.cpp (无 sigmoid)
-     * @param raw_output 推理得到的原始输出 vector (logits)
-     * @param prep_result 预处理结果 (获取 scale, offset)
-     * @param original_image_size 原始图像尺寸
-     * @return 检测结果的 vector
-     */
-    std::vector<Detection> postprocess(
-        const ModelOutput& raw_output,
-        const PreprocessResult& prep_result,
-        const cv::Size& original_image_size);
-
-    const std::vector<std::string>& get_class_names() const { return g_classes; }
 
 private:
-    // [移除] convert_to_nchw 不再需要
-    // void convert_to_nchw(const PreprocessResult& input);
+    PreprocessData preprocess(const cv::Mat& original_image);
+    bool inference(const PreprocessData& preproc_data);
+    
+    /**
+     * @brief 执行后处理 (*** 已更新 ***)
+     * @return std::vector<Detection> 最终检测结果
+     */
+    std::vector<Detection> postprocess(const PreprocessData& preproc_data);
+    
+    void unload_model();
 
-    // [移除] sigmoid 辅助函数 (如果严格模仿 object_detector.cpp)
-    // inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
+private:
     int model_width_;
     int model_height_;
-    int num_classes_ = 80;
+    float conf_thresh_;
+    float nms_thresh_;
+    bool is_initialized_ = false;
 
-    // [移除] nchw_buffer_ 不再需要
-    // std::vector<float> nchw_buffer_;
+    // (YOLOX-S 80类)
+    const int num_classes_ = 80;
+    const int num_outputs_per_anchor_ = 85; // 80(classes) + 4(box) + 1(obj)
+    const std::vector<int> strides_ = {8, 16, 32}; // 3个检测头
 
-    std::unique_ptr<AscendRunner> runner_; // AscendRunner 需要能处理 CV_8UC3 HWC
+    // --- AscendCL 核心成员 ---
+    int device_id_ = 0;
+    aclrtContext context_ = nullptr;
+    aclrtStream stream_ = nullptr;
+    
+    uint32_t model_id_ = 0;
+    aclmdlDesc* model_desc_ = nullptr;
+    
+    // --- Model IO Buffers ---
+    
+    // Input
+    void* input_buffer_ = nullptr; // 设备Buffer
+    size_t input_buffer_size_ = 0;
+    aclmdlDataset* input_dataset_ = nullptr;
 
-    std::vector<std::string> g_classes; // 来自 res_sender.cpp
+    // Outputs
+    std::vector<ModelOutput> output_buffers_;
+    aclmdlDataset* output_dataset_ = nullptr;
 };

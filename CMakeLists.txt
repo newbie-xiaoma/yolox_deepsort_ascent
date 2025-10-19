@@ -35,7 +35,6 @@ include_directories(
 add_executable(run_test
     src/main.cpp
     src/detector/yolox_detector.cpp
-    src/utils/ascend_runner.cpp
 )
 
 # --- 5. 链接所有库 ---
