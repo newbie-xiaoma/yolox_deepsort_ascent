@@ -65,7 +65,8 @@ void
                         newSampleFeatures = newFeatOne.block(0, 0, this->budget, 512);
                     } else {
                         newSampleFeatures.block(0, 0, this->budget - addSize, 512) =
-                            samples[track_id].block(addSize - 1, 0, this->budget - addSize, 512).eval();
+                            // *** 修正点 1 ***
+                            samples[track_id].block(oldSize - (this->budget - addSize), 0, this->budget - addSize, 512).eval();
                         newSampleFeatures.block(this->budget - addSize, 0, addSize,512) = newFeatOne;
                     }
                     samples[track_id] = newSampleFeatures;
@@ -74,7 +75,8 @@ void
                         samples[track_id] = newFeatOne.block(0, 0, this->budget, 512);
                     } else {
                         samples[track_id].block(0, 0, this->budget - addSize, 512) =
-                            samples[track_id].block(addSize - 1, 0, this->budget - addSize, 512).eval();
+                            // *** 修正点 2 ***
+                            samples[track_id].block(oldSize - (this->budget - addSize), 0, this->budget - addSize, 512).eval();
                         samples[track_id].block(this->budget - addSize, 0, addSize, 512) = newFeatOne;
                     }
                 }

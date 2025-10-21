@@ -124,8 +124,24 @@ void DeepSortTracker::update(const cv::Mat& frame, const std::vector<Detection>&
     metric_->partial_fit(tid_feats, active_track_ids);
 
     tracked_objects.clear();
+
+    // *** 添加调试日志 (1/3) ***
+    if (!tracks_.empty()) {
+        std::cout << "  [Debug Tracker] 开始填充 tracked_objects。当前共有 " << tracks_.size() << " 个轨迹。" << std::endl;
+    }
+
     for (const auto& track : tracks_) {
-        if (track.is_confirmed() && track.time_since_update == 0) {
+
+        // *** 添加调试日志 (2/3) ***
+        std::cout << "    [Debug Track ID: " << track.track_id << "] "
+                  << "状态: " << static_cast<int>(track.state) 
+                  << ", is_deleted(): " << (track.is_deleted() ? "true" : "false")
+                  << ", time_since_update: " << track.time_since_update
+                  << std::endl;
+
+        if ( !track.is_deleted() && track.time_since_update == 0) {
+            // *** 添加调试日志 (3/3) ***
+            std::cout << "      >> 符合条件! 添加到 tracked_objects." << std::endl;
             TrackedObject obj;
             DETECTBOX tlwh_box = track.to_tlwh();
             obj.left = static_cast<int>(tlwh_box(0));
@@ -141,99 +157,88 @@ void DeepSortTracker::update(const cv::Mat& frame, const std::vector<Detection>&
 }
 
 void DeepSortTracker::_match(const DETECTIONS& detections, TRACKER_MATCHD& res) {
-    // 1. 初始化
-    std::vector<int> track_indices, detection_indices;
-    // 收集所有非删除状态的轨迹索引
-    for(size_t i = 0; i < tracks_.size(); ++i) { 
-        if (!tracks_[i].is_deleted()) {
-            track_indices.push_back(static_cast<int>(i)); 
-        }
-    }
-    // 收集所有检测索引
+    
+    // --- 1. Get all detections ---
+    std::vector<int> detection_indices; 
     for(size_t i = 0; i < detections.size(); ++i) { 
         detection_indices.push_back(static_cast<int>(i)); 
     }
 
-    res.matches.clear();
-    res.unmatched_tracks = track_indices; // 初始假设所有轨迹都未匹配
-    res.unmatched_detections = detection_indices; // 初始假设所有检测都未匹配
-
-    // 如果没有轨迹或检测，直接返回
-    if(track_indices.empty() || detection_indices.empty()) {
-        return;
+    // --- 2. Split tracks into Confirmed and Tentative ---
+    std::vector<int> confirmed_track_indices;
+    std::vector<int> tentative_track_indices;
+    for(size_t i = 0; i < tracks_.size(); ++i) { 
+        if (tracks_[i].is_deleted()) continue;
+        
+        if (tracks_[i].is_confirmed()) {
+            confirmed_track_indices.push_back(static_cast<int>(i));
+        } else { // is_tentative()
+            tentative_track_indices.push_back(static_cast<int>(i));
+        }
     }
 
-    // 获取 linear_assignment 单例
+    // Get linear_assignment instance
     linear_assignment* la = linear_assignment::getInstance();
-
-    // 2. 第一次匹配：门控度量 (Gated Metric)
-    // (结合了外观特征和马氏距离)
-    // 注意：我们传入 this 指针和 gated_metric 函数指针
-    TRACKER_MATCHD gated_results = la->min_cost_matching(
-        this,                           // DeepSortTracker* distance_metric
-        &DeepSortTracker::gated_metric, // GATED_METRIC_FUNC distance_metric_func
-        max_cosine_distance_,           // float max_distance
-        tracks_,                        // std::vector<Track> &tracks
-        detections,                     // const DETECTIONS &detections
-        track_indices,                  // std::vector<int> &track_indices (所有活跃轨迹)
-        detection_indices               // std::vector<int> &detection_indices (所有检测)
-    );
-
-    // 3. 处理第一次匹配结果
-    res.matches = gated_results.matches; // 存储匹配成功的对
-    std::vector<int> current_unmatched_dets = gated_results.unmatched_detections; // 第一次未匹配的检测
-
-    // 筛选出第一次未匹配的、且非 "暂定(Tentative)" 状态的轨迹，用于 IoU 匹配
-    std::vector<int> iou_track_indices;
-    for (int idx : gated_results.unmatched_tracks) { // 遍历第一次未匹配的轨迹
-        if (!tracks_[idx].is_tentative()) {
-            iou_track_indices.push_back(idx);
-        }
-    }
-    // (第一次未匹配的 "暂定" 轨迹保留在 res.unmatched_tracks 中，如果它们也在 iou_track_indices 中，
-    //  我们将在下一步更新最终的未匹配轨迹列表)
-
-
-    // 4. 第二次匹配：IOU 匹配
-    // (仅针对第一次未匹配的 "确认" 轨迹 和 未匹配的检测)
-    if (!iou_track_indices.empty() && !current_unmatched_dets.empty()) {
-        
-        TRACKER_MATCHD iou_results = la->min_cost_matching(
-            this,                       // DeepSortTracker* distance_metric
-            &DeepSortTracker::iou_cost, // GATED_METRIC_FUNC distance_metric_func
-            max_iou_distance_,          // float max_distance
-            tracks_,                    // std::vector<Track> &tracks
-            detections,                 // const DETECTIONS &detections
-            iou_track_indices,          // std::vector<int> &track_indices (未匹配的 confirmed 轨迹)
-            current_unmatched_dets      // std::vector<int> &detection_indices (未匹配的检测)
+    
+    // --- 3. First Match: Cascade (ReID + KF) for Confirmed tracks ---
+    // (我们使用 matching_cascade，它会按轨迹年龄(age)进行级联匹配)
+    TRACKER_MATCHD cascade_results;
+    if (!confirmed_track_indices.empty() && !detection_indices.empty()) {
+        cascade_results = la->matching_cascade(
+            this,
+            &DeepSortTracker::gated_metric, // Use gated_metric (ReID + KF)
+            max_cosine_distance_,
+            max_age_,                       // cascade_depth (使用 max_age 作为级联深度)
+            tracks_,
+            detections,
+            confirmed_track_indices,        // 只匹配 confirmed 轨迹
+            detection_indices             // 匹配所有 detections
         );
-
-        // 5. 合并两次匹配的结果
-        
-        // 添加 IOU 匹配成功的对
-        res.matches.insert(res.matches.end(), iou_results.matches.begin(), iou_results.matches.end());
-        
-        // 最终未匹配的检测 = IOU 匹配后仍然未匹配的检测
-        res.unmatched_detections = iou_results.unmatched_detections;
-        
-        // 最终未匹配的轨迹 = 第一次未匹配的 "暂定" 轨迹 + IOU 匹配后仍然未匹配的轨迹
-        std::vector<int> final_unmatched_tracks;
-        for (int idx : gated_results.unmatched_tracks) { // 遍历第一次未匹配的轨迹
-            if (tracks_[idx].is_tentative()) {
-                final_unmatched_tracks.push_back(idx); // 保留所有未匹配的 "暂定" 轨迹
-            }
-        }
-        // 添加 IOU 阶段未匹配的轨迹
-        final_unmatched_tracks.insert(final_unmatched_tracks.end(), iou_results.unmatched_tracks.begin(), iou_results.unmatched_tracks.end());
-        res.unmatched_tracks = final_unmatched_tracks;
-
     } else {
-        // 4b. 如果没有运行 IOU 匹配
-        // 最终未匹配的检测 = 第一次未匹配的检测
-        res.unmatched_detections = current_unmatched_dets;
-        // 最终未匹配的轨迹 = 第一次未匹配的轨迹
-        res.unmatched_tracks = gated_results.unmatched_tracks;
+        // 如果没有 confirmed 轨迹，则它们都“未匹配”
+        cascade_results.unmatched_tracks = confirmed_track_indices;
+        cascade_results.unmatched_detections = detection_indices;
     }
+
+    // --- 4. 准备 IOU 匹配 ---
+    // IOU 匹配的轨迹 = 所有未匹配的 Confirmed 轨迹 + 所有 Tentative 轨迹
+    std::vector<int> iou_track_indices = cascade_results.unmatched_tracks;
+    iou_track_indices.insert(iou_track_indices.end(), 
+                             tentative_track_indices.begin(), 
+                             tentative_track_indices.end());
+    
+    // IOU 匹配的检测 = 上一步级联匹配剩下的检测
+    std::vector<int> remaining_detection_indices = cascade_results.unmatched_detections;
+
+    // --- 5. Second Match: IOU for Tentative tracks and Unmatched Confirmed ---
+    TRACKER_MATCHD iou_results;
+    if (!iou_track_indices.empty() && !remaining_detection_indices.empty()) {
+        
+        iou_results = la->min_cost_matching(
+            this,
+            &DeepSortTracker::iou_cost,     // 只使用 IOU cost
+            max_iou_distance_,
+            tracks_,
+            detections,
+            iou_track_indices,              // (Unmatched Confirmed + All Tentative)
+            remaining_detection_indices   // (Detections left over from cascade)
+        );
+    } else {
+        // 如果没有轨迹或检测进行 IOU 匹配
+        iou_results.unmatched_tracks = iou_track_indices;
+        iou_results.unmatched_detections = remaining_detection_indices;
+    }
+
+    // --- 6. 组合最终结果 ---
+    // 匹配 = 级联匹配成功的 + IOU 匹配成功的
+    res.matches = cascade_results.matches;
+    res.matches.insert(res.matches.end(), iou_results.matches.begin(), iou_results.matches.end());
+    
+    // 未匹配轨迹 = IOU 匹配后仍然未匹配的
+    res.unmatched_tracks = iou_results.unmatched_tracks;
+    
+    // 未匹配检测 = IOU 匹配后仍然未匹配的
+    res.unmatched_detections = iou_results.unmatched_detections;
 }
 
 void DeepSortTracker::_initiate_track(const DETECTION_ROW& detection, CLSCONF clsConf) {
@@ -264,7 +269,7 @@ DYNAMICM DeepSortTracker::gated_metric(
         for (size_t c = 0; c < detection_indices.size(); ++c) {
             std::vector<DETECTBOX> measurement = {dets[detection_indices[c]].to_xyah()};
             Eigen::Matrix<float, 1, -1> gating_dist_mat = kf_->gating_distance(
-                tracks[track_indices[r]].mean, tracks[track_indices[r]].covariance, measurement, true);
+                tracks[track_indices[r]].mean, tracks[track_indices[r]].covariance, measurement,false);
             
             float gating_dist = (gating_dist_mat.cols() > 0 && gating_dist_mat.rows() > 0) ? gating_dist_mat(0, 0) : kMaxCost;
             if (gating_dist > gating_threshold) {
@@ -297,11 +302,14 @@ DYNAMICM DeepSortTracker::gated_metric(
             }
         }
         for (size_t c = 0; c < detection_indices.size(); c++) {
+            // 不使用外观匹配
              float cost = (target_idx != -1 && c < cost_matrix.rows() && target_idx < cost_matrix.cols()) ? cost_matrix(c, target_idx) : max_cosine_distance_ + 0.1f;
              if (cost > max_cosine_distance_) {
                   final_cost_matrix(r, c) = kMaxCost;
                   continue;
              }
+            // *** 修正：强制 cost 为 0.0，只依赖运动门控 ***
+            // float cost = 0.0f;
 
             std::vector<DETECTBOX> measurement = {dets[detection_indices[c]].to_xyah()};
             auto gating_dist_mat = kf_->gating_distance(tracks[track_indices[r]].mean, tracks[track_indices[r]].covariance, measurement, false);
