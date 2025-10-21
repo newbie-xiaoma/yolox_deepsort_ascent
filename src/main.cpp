@@ -13,28 +13,14 @@
 #include "acl/acl.h"
 
 // YOLOX 检测器
-#include "detector/yolox_detector.h" // 包含 Detection 结构体
+#include "detector/yolox_detector.h" //
 
 // DeepSORT 跟踪器
-#include "tracker/deepsort_tracker.h" // 包含 DeepSORT 跟踪器
-
-// *** TrackedObject 结构体定义 ***
-// (根据您的定义，它现在在 main.cpp 中是已知的，
-// 可能是通过 deepsort_tracker.h 间接包含的)
-// struct TrackedObject
-// {
-//     int left;
-//     int top;
-//     int right;
-//     int bottom;
-//     int class_id;
-//     float prob;
-//     int track_id;
-// };
-// (假设 deepsort_tracker.h 已经包含了这个结构体)
+#include "tracker/deepsort_tracker.h" //
+#include "common/package.h"       // 包含 TrackedObject 结构体
 
 
-// COCO 类别名称 (保持不变)
+// COCO 类别名称
 static std::vector<std::string> g_classes = {
     "person", "bicycle", "car", "motorbike ", "aeroplane ", "bus ", "train", "truck ", "boat", "traffic light",
     "fire hydrant", "stop sign ", "parking meter", "bench", "bird", "cat", "dog ", "horse ", "sheep", "cow", "elephant",
@@ -58,7 +44,6 @@ void draw_tracks(cv::Mat& image, const std::vector<TrackedObject>& tracks) {
 
         // 获取或生成颜色
         if (track_colors.find(track_id) == track_colors.end()) {
-            // 生成基于 ID 的伪随机颜色
             cv::RNG rng(track_id);
             track_colors[track_id] = cv::Scalar(rng.uniform(0, 255), rng.uniform(0, 255), rng.uniform(0, 255));
         }
@@ -74,6 +59,8 @@ void draw_tracks(cv::Mat& image, const std::vector<TrackedObject>& tracks) {
 
         // 构建标签文本 (ID + 类别)
         std::string label = "ID: " + std::to_string(track_id);
+        
+        // (TrackedObject 包含 class_id)
         if (track.class_id >= 0 && track.class_id < g_classes.size()) {
              label = g_classes[track.class_id] + " " + label;
         }
@@ -115,7 +102,7 @@ int main() {
     std::string yolox_om_path = "../models/yolox_s.om";
     int device_id = 0; // 假设使用 0 号设备
 
-    if (!detector.init(yolox_om_path, device_id)) {
+    if (!detector.init(yolox_om_path, device_id)) { //
         std::cerr << "YOLOX 检测器初始化失败 (检查路径: " << yolox_om_path << ")" << std::endl;
         aclFinalize();
         return -1;
@@ -124,7 +111,7 @@ int main() {
 
 
     // --- 3. 初始化 DeepSORT 跟踪器 ---
-    std::string reid_om_path = "../models/osnet_x0_25_market1501.om"; // 假设 Re-ID 模型路径
+    std::string reid_om_path = "../models/osnet_x0_25.om"; // 假设 Re-ID 模型路径
     
     // DeepSORT 超参数
     float max_cosine_distance = 0.2f;
@@ -133,7 +120,8 @@ int main() {
     int max_age = 30;
     int n_init = 3;
     
-    // 构造函数 (根据 deepsort_tracker.h)
+    // *** 修正：使用 7 个参数的构造函数 ***
+    // (这修复了 'no matching function' 错误)
     DeepSortTracker tracker(
         reid_om_path,
         max_cosine_distance, 
@@ -185,41 +173,41 @@ int main() {
         }
 
         // (步骤 A) 获取检测结果 (YOLOX)
-        std::vector<Detection> detections = detector.detect(frame);
+        std::vector<Detection> detections = detector.detect(frame); //
         
-        // (可选) 过滤掉非 'person' 类别
-        std::vector<Detection> person_detections;
+        // (步骤 B) *** 修正：过滤 "car" (ID 2)，根据您的日志 ***
+        std::vector<Detection> car_detections;
         for (const auto& det : detections) {
-            if (det.class_id == 2) { // 0 对应 g_classes 中的 "person"
-                person_detections.push_back(det);
+            if (det.class_id == 2) { // 2 对应 g_classes 中的 "car"
+                car_detections.push_back(det);
             }
         }
 
-        // (步骤 B) 更新 DeepSORT 跟踪器
+        // (步骤 C) 更新 DeepSORT 跟踪器
         
         // 1. 定义用于接收结果的
-        std::vector<TrackedObject> tracked_objects; // (这个结构体由您提供)
+        std::vector<TrackedObject> tracked_objects; //
 
         // 2. 调用 3 参数版本的 update
-        tracker.update(frame, person_detections, tracked_objects);
+        tracker.update(frame, car_detections, tracked_objects); //
 
-        // (步骤 C) 
+        // (步骤 D) 
         if (frame_count % 30 == 0) { // 每 30 帧打印一次日志
-            std::cout << "  [帧 " << frame_count << "] 检测到 " << person_detections.size() 
+            std::cout << "  [帧 " << frame_count << "] 检测到 " << car_detections.size() 
                       << " 个目标, 活跃轨迹: " << tracked_objects.size() << " 个。" << std::endl;
         }
 
-        // (步骤 D) 在当前帧上绘制跟踪结果
+        // (步骤 E) 在当前帧上绘制跟踪结果
         draw_tracks(frame, tracked_objects); // 传入 tracked_objects
 
-        // (步骤 E) 将处理后的帧写入输出视频
+        // (步骤 F) 将处理后的帧写入输出视频
         writer.write(frame);
 
         frame_count++;
-    } // *** 修复：这里是 while 循环的结束 '}' ***
+    }
 
     std::cout << "========================================" << std::endl;
-    std::cout << "视频处理结束，总共处理了 " << frame_count << " C 帧。" << std::endl;
+    std::cout << "视频处理结束，总共处理了 " << frame_count << " 帧。" << std::endl;
     std::cout << "结果已保存到: " << output_video_path << std::endl;
     std::cout << "========================================" << std::endl;
 
@@ -234,4 +222,4 @@ int main() {
     std::cout << "ACL 全局销毁成功" << std::endl;
 
     return 0;
-} // *** 修复：这里是 main 函数的结束 '}' ***
+}

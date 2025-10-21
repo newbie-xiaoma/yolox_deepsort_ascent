@@ -49,6 +49,7 @@ public:
      */
     bool init(const std::string& om_model_path, int device_id = 0);
 
+    int get_feature_dim() const { return feature_dim_; }
     /**
      * @brief 从一帧图像中的多个检测框裁剪、预处理并提取 ReID 特征.
      * @param frame 原始视频帧 (BGR, CV_8UC3).

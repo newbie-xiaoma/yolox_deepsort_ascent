@@ -31,6 +31,8 @@ public:
 
     bool init();
 
+    int get_feature_dim() const { return feature_dim_; }
+    
     void update(const cv::Mat& frame, const std::vector<Detection>& detections, std::vector<TrackedObject>& tracked_objects);
 
     DYNAMICM gated_metric(
