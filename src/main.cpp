@@ -3,9 +3,11 @@
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp> // 用于绘制矩形和文本
+#include <opencv2/videoio.hpp> // *** 用于视频读写 ***
 #include "acl/acl.h"
 #include <vector> // 用于 std::vector
 #include <string> // 用于 std::string
+#include <iostream> // *** 用于 std::cout, std::cerr ***
 
 // *** 从 res_sender.cpp 复制过来的 COCO 类别名称 ***
 static std::vector<std::string> g_classes = {
@@ -17,11 +19,10 @@ static std::vector<std::string> g_classes = {
     "pottedplant", "bed", "diningtable", "toilet ", "tvmonitor", "laptop	", "mouse	", "remote ", "keyboard ", "cell phone", "microwave ",
     "oven ", "toaster", "sink", "refrigerator ", "book", "clock", "vase", "scissors ", "teddy bear ", "hair drier", "toothbrush "};
 
-
 // *** 用于绘制结果的辅助函数 (来自 res_sender.cpp 逻辑) ***
 void draw_detections(cv::Mat& image, const std::vector<Detection>& detections) {
     if (detections.empty()) {
-        std::cout << "没有检测到目标，无法绘制。" << std::endl;
+        // std::cout << "没有检测到目标，无法绘制。" << std::endl; // 在视频中太吵了
         return;
     }
     for (const auto& det : detections) {
@@ -29,6 +30,9 @@ void draw_detections(cv::Mat& image, const std::vector<Detection>& detections) {
         if (det.class_id < 0 || det.class_id >= g_classes.size()) {
             std::cerr << "警告: 检测到无效的 class_id: " << det.class_id << std::endl;
             continue;
+        }
+        if (det.class_id!=0 && det.class_id!=2){
+            return;
         }
 
         // 定义框和颜色
@@ -57,17 +61,11 @@ void draw_detections(cv::Mat& image, const std::vector<Detection>& detections) {
          if (text_origin.x < 0) {
             text_origin.x = 0; // 防止文本超出左边界
         }
-
-
-        // (可选) 绘制文本背景
-        // cv::rectangle(image, text_origin + cv::Point(0, baseline),
-        //               text_origin + cv::Point(label_size.width, -label_size.height),
-        //               color, cv::FILLED);
-
+        
         // 绘制文本
         cv::putText(image, label, text_origin, cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv::LINE_AA);
     }
-     std::cout << "已在图像上绘制 " << detections.size() << " 个检测框。" << std::endl;
+     // std::cout << "已在图像上绘制 " << detections.size() << " 个检测框。" << std::endl;
 }
 
 int main() {
@@ -85,57 +83,110 @@ int main() {
 
     // 2. 初始化检测器
     // (可以调整阈值)
-    YoloxDetector detector(model_width, model_height, 0.25f, 0.45f);
+    YoloxDetector detector(model_width, model_height, 0.01f, 0.45f);
 
     // 3. 加载 .om 模型并初始化Ascend资源
-    // *** 确保你使用的是正确的相对路径 (如果你在 /run 目录运行) ***
-    std::string om_path = "../models/yolox_s.om";
-
+    std::string om_path = "../models/yolox_s_new.om";
     if (!detector.init(om_path, 0)) { // 0 是设备ID
         std::cerr << "检测器初始化失败 (检查路径: " << om_path << ")" << std::endl;
         aclFinalize();
         return -1;
     }
+    std::cout << "检测器初始化成功。" << std::endl;
 
-    // 4. 加载一张测试图片
-    // *** 确保你使用的是正确的相对路径 (如果你在 /run 目录运行) ***
-    std::string test_image_path = "../data/images/test.jpg";
-    cv::Mat image = cv::imread(test_image_path); // *** 这是原始图像，用于最终绘图 ***
-    if (image.empty()) {
+
+    // ===================================================================
+    //                     *** 新增：图像测试 ***
+    // ===================================================================
+    std::cout << "\n========================================" << std::endl;
+    std::cout << "--- 图像测试开始 (test.jpg) ---" << std::endl;
+    
+    std::string test_image_path = "../data/images/person.jpg";
+    cv::Mat test_image = cv::imread(test_image_path); 
+    if (test_image.empty()) {
         std::cerr << "无法加载测试图片: " << test_image_path << std::endl;
+    } else {
+        std::vector<Detection> img_results = detector.detect(test_image);
+        std::cout << "--- [图像测试] 共找到 " << img_results.size() << " 个目标。 ---" << std::endl;
+        draw_detections(test_image, img_results);
+        std::string img_output_path = "test_jpg_debug_result.jpg";
+        cv::imwrite(img_output_path, test_image);
+        std::cout << "--- 图像测试完成, 结果保存在 " << img_output_path << " ---" << std::endl;
+    }
+    std::cout << "========================================\n" << std::endl;
+
+
+    // ===================================================================
+    //                   *** 现有：视频处理 ***
+    // ===================================================================
+    std::cout << "--- 视频处理开始 (test_person.mp4) ---" << std::endl;
+    
+    // --- 4. 打开视频文件 ---
+    std::string video_path = "../data/videos/test.mp4";
+    cv::VideoCapture cap(video_path);
+    if (!cap.isOpened()) {
+        std::cerr << "错误: 无法打开视频文件: " << video_path << std::endl;
         aclFinalize();
         return -1;
     }
+    std::cout << "测试视频打开成功: " << video_path << std::endl;
 
-    // 5. 调用detect函数获取检测结果
-    // *** 注意：传入 detect 的是原始图像 image 的副本或直接是 image ***
-    // detect 函数内部会进行预处理，不会修改原始 image
-    std::vector<Detection> results = detector.detect(image);
+    // --- 5. 创建视频写入器 ---
+    int frame_width = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
+    int frame_height = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
+    double fps = cap.get(cv::CAP_PROP_FPS);
+    std::string output_video_path = "detection_video_result.mp4";
+    cv::VideoWriter writer(output_video_path, cv::VideoWriter::fourcc('m', 'p', '4', 'v'), fps, cv::Size(frame_width, frame_height));
 
-    std::cout << "========================================" << std::endl;
-    std::cout << "检测完成，共找到 " << results.size() << " 个目标。" << std::endl;
-    std::cout << "========================================" << std::endl;
+    if (!writer.isOpened()) {
+        std::cerr << "错误: 无法创建视频写入器！路径: " << output_video_path << std::endl;
+        cap.release();
+        aclFinalize();
+        return -1;
+    }
+    std::cout << "视频写入器创建成功，将保存到: " << output_video_path << std::endl;
 
-    // (postprocess 函数内部仍然会打印详细结果到控制台)
 
-    // --- 6. 在原始图像上绘制检测结果 ---
-    // *** 将检测结果绘制在原始 image 上 ***
-    draw_detections(image, results);
+    // --- 6. 循环处理视频帧 ---
+    cv::Mat frame;
+    int frame_count = 0;
+    std::cout << "开始处理视频帧..." << std::endl;
 
-    // --- 7. 保存带有检测框的图像 ---
-    std::string output_path = "detection_result.jpg"; // 保存在当前运行目录下 (即 /run 目录)
-    bool save_success = cv::imwrite(output_path, image);
-    if (save_success) {
-        std::cout << "检测结果图像已保存到: " << output_path << std::endl;
-    } else {
-        std::cerr << "错误: 保存检测结果图像失败！路径: " << output_path << std::endl;
+    while (true) {
+        cap >> frame; // 读取一帧
+        if (frame.empty()) {
+            std::cout << "视频处理完成 (读取到空帧)。" << std::endl;
+            break;
+        }
+        cv::cvtColor(frame, frame, cv::COLOR_RGB2BGR);
+        // 7. 调用detect函数获取检测结果
+        std::vector<Detection> results = detector.detect(frame);
+
+        if (frame_count % 30 == 0) { // 每 30 帧打印一次日志
+            std::cout << "  [帧 " << frame_count << "] 检测到 " << results.size() << " 个目标。\"" << std::endl;
+        }
+
+        // 8. 在当前帧上绘制检测结果
+        draw_detections(frame, results);
+
+        // 9. 将处理后的帧写入输出视频
+        writer.write(frame);
+
+        frame_count++;
     }
 
+    std::cout << "========================================" << std::endl;
+    std::cout << "视频处理结束，总共处理了 " << frame_count << " 帧。" << std::endl;
+    std::cout << "结果已保存到: " << output_video_path << std::endl;
+    std::cout << "========================================" << std::endl;
 
-    // 8. 销毁检测器
-    // (析构函数 ~YoloxDetector 会自动调用 unload_model)
 
-    // --- 9. 全局ACL销毁 ---
+    // --- 10. 释放资源 ---
+    cap.release();
+    writer.release();
+    // 析构函数 ~YoloxDetector 会自动调用 unload_model
+
+    // --- 11. 全局ACL销毁 ---
     aclFinalize();
     std::cout << "ACL 全局销毁成功" << std::endl;
 

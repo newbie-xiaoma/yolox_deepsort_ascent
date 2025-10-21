@@ -64,7 +64,14 @@ bool YoloxDetector::init(const std::string& om_model_path, int device_id) {
 
     // 5. 分配输入内存 (Device侧)
     ACL_CHECK(aclrtMalloc(&input_buffer_, input_buffer_size_, ACL_MEM_MALLOC_HUGE_FIRST), "分配设备输入内存失败");
-
+    // *** 新增：一次性分配 NCHW 主机侧缓冲区 ***
+    // (大小与设备侧输入缓冲区完全一致)
+    size_t nchw_float_count = input_buffer_size_ / sizeof(float);
+    nchw_host_buffer_ = new (std::nothrow) float[nchw_float_count];
+    if (nchw_host_buffer_ == nullptr) {
+        std::cerr << "错误: 分配 NCHW host 缓冲区失败!" << std::endl;
+        return false;
+    }
     // 6. 获取输出信息
     size_t output_num = aclmdlGetNumOutputs(model_desc_);
     std::cout << "模型输出数量: " << output_num << std::endl;
@@ -105,6 +112,25 @@ bool YoloxDetector::init(const std::string& om_model_path, int device_id) {
         return false;
     }
 
+    // *** 新增步骤 9: 将Buffer永久添加到Input Dataset ***
+    auto input_data_buf = aclCreateDataBuffer(input_buffer_, input_buffer_size_);
+    if (aclmdlAddDatasetBuffer(input_dataset_, input_data_buf) != ACL_SUCCESS) {
+        std::cerr << "初始化时添加 Input Buffer 到 Dataset 失败" << std::endl;
+        aclDestroyDataBuffer(input_data_buf); // 清理已创建的buffer
+        return false;
+    }
+
+    // *** 新增步骤 10: 将Buffer永久添加到Output Dataset ***
+    for (auto& out_buf : output_buffers_) {
+        auto output_data_buf = aclCreateDataBuffer(out_buf.device_buffer, out_buf.size);
+        if (aclmdlAddDatasetBuffer(output_dataset_, output_data_buf) != ACL_SUCCESS) {
+            std::cerr << "初始化时添加 Output Buffer 到 Dataset 失败" << std::endl;
+            aclDestroyDataBuffer(output_data_buf); // 清理已创建的buffer
+            // 注意：这里如果失败，之前循环中成功添加的 buffer 会由 unload_model 统一清理
+            return false;
+        }
+    }
+
     is_initialized_ = true;
     std::cout << "YoloxDetector: Ascend资源初始化成功" << std::endl;
     return true;
@@ -124,6 +150,11 @@ void YoloxDetector::unload_model() {
     if (input_buffer_ != nullptr) {
         aclrtFree(input_buffer_);
         input_buffer_ = nullptr;
+    }
+    // *** 新增：释放 NCHW 主机侧缓冲区 ***
+    if (nchw_host_buffer_ != nullptr) {
+        delete[] nchw_host_buffer_;
+        nchw_host_buffer_ = nullptr;
     }
 
     if (input_dataset_ != nullptr) {
@@ -183,6 +214,19 @@ void YoloxDetector::unload_model() {
 
 // --- 预处理函数 (*** 重新加入归一化和标准化 ***) ---
 PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
+
+    if (original_image.type() != CV_8UC3) {
+        std::cerr << "错误: 预处理接收到非 CV_8UC3 图像! 实际 Type: " 
+                  << original_image.type() 
+                  << " (通道数: " << original_image.channels() << ")" << std::endl;
+        
+        // 返回一个带“错误标记”的数据
+        PreprocessData error_data;
+        error_data.original_height = 0; // 使用 0 高度作为错误标记
+        error_data.processed_image = cv::Mat(model_height_, model_width_, CV_32FC3, cv::Scalar(0,0,0));
+        return error_data;
+    }
+
     cv::Mat img;
     // Step 1 & 3: 读取图像 (BGR) 并转换为 RGB
     cv::cvtColor(original_image, img, cv::COLOR_BGR2RGB);
@@ -207,7 +251,8 @@ PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
         img.convertTo(temp_float, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
         cv::subtract(temp_float, mean, temp_float);      // 减均值 (每个通道)
         cv::divide(temp_float, std_dev, processed_float_img); // 除以标准差 (每个通道)
-
+        // Step 4: 仅转 Float32, 除以 255
+        // img.convertTo(processed_float_img, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
         result.scale = 1.0f;
         result.x_offset = 0;
         result.y_offset = 0;
@@ -234,6 +279,8 @@ PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
         letterbox_img.convertTo(temp_float, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
         cv::subtract(temp_float, mean, temp_float);                 // 减均值
         cv::divide(temp_float, std_dev, processed_float_img);    // 除以标准差
+        // Step 4: 仅转 Float32, 除以 255
+        // letterbox_img.convertTo(processed_float_img, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
     }
 
     // Step 5 (部分): 格式仍为 HWC (由 cv::Mat 隐式表示)
@@ -249,7 +296,12 @@ PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
 bool YoloxDetector::inference(const PreprocessData& preproc_data) {
 
     // --- 0. 准备 HWC -> NCHW 转换 ---
-    const cv::Mat& hwc_image = preproc_data.processed_image; // 这是 CV_32FC3 (HWC), 已标准化
+    cv::Mat hwc_image = preproc_data.processed_image; // 这是 CV_32FC3 (HWC), 已标准化
+
+
+    if (!hwc_image.isContinuous()) {
+        hwc_image = hwc_image.clone(); // 强制创建连续内存的副本
+    }
     int height = hwc_image.rows;
     int width = hwc_image.cols;
     int channels = hwc_image.channels(); // 应该是 3
@@ -270,12 +322,6 @@ bool YoloxDetector::inference(const PreprocessData& preproc_data) {
         return false;
     }
 
-    // 在 Host 端分配 NCHW 缓冲区
-    float* nchw_buffer = new (std::nothrow) float[channels * height * width];
-    if (nchw_buffer == nullptr) {
-        std::cerr << "错误: 分配 NCHW host 缓冲区失败!" << std::endl;
-        return false;
-    }
 
     // 手动执行 HWC 到 NCHW 的转换
     int channel_plane_size = height * width;
@@ -283,53 +329,20 @@ bool YoloxDetector::inference(const PreprocessData& preproc_data) {
         for (int w = 0; w < width; ++w) {
             for (int c = 0; c < channels; ++c) {
                 const float* hwc_pixel = hwc_image.ptr<float>(h, w);
-                nchw_buffer[c * channel_plane_size + h * width + w] = hwc_pixel[c];
+                nchw_host_buffer_[c * channel_plane_size + h * width + w] = hwc_pixel[c];
             }
         }
     }
 
     // --- 1. H->D 内存拷贝 (拷贝转换后的 NCHW 数据) ---
     auto ret = aclrtMemcpy(input_buffer_, input_buffer_size_,
-                           nchw_buffer, nchw_data_size, // 使用 NCHW buffer 和大小
+                           nchw_host_buffer_, nchw_data_size, // 使用 NCHW buffer 和大小
                            ACL_MEMCPY_HOST_TO_DEVICE);
 
-    // *** 转换完成后，立即释放 Host 端的 NCHW 临时缓冲区 ***
-    delete[] nchw_buffer;
-    nchw_buffer = nullptr; // 防止悬挂指针
 
     if (ret != ACL_SUCCESS) {
         std::cerr << "Host to Device (NCHW) 内存拷贝失败! ret=" << ret << std::endl;
         return false;
-    }
-
-
-    // --- 2. 清空并重建 Datasets (逻辑不变) ---
-    size_t num_input_buffers = aclmdlGetDatasetNumBuffers(input_dataset_);
-    for (size_t i = 0; i < num_input_buffers; ++i) {
-        auto data_buf = aclmdlGetDatasetBuffer(input_dataset_, num_input_buffers - 1 - i);
-        aclDestroyDataBuffer(data_buf);
-    }
-
-    auto input_data_buf = aclCreateDataBuffer(input_buffer_, input_buffer_size_);
-    ret = aclmdlAddDatasetBuffer(input_dataset_, input_data_buf);
-    if (ret != ACL_SUCCESS) {
-        std::cerr << "添加 Input Buffer 到 Dataset 失败! ret=" << ret << std::endl;
-        return false;
-    }
-
-    size_t num_output_buffers = aclmdlGetDatasetNumBuffers(output_dataset_);
-    for (size_t i = 0; i < num_output_buffers; ++i) {
-        auto data_buf = aclmdlGetDatasetBuffer(output_dataset_, num_output_buffers - 1 - i);
-        aclDestroyDataBuffer(data_buf);
-    }
-
-    for (auto& out_buf : output_buffers_) {
-        auto output_data_buf = aclCreateDataBuffer(out_buf.device_buffer, out_buf.size);
-        ret = aclmdlAddDatasetBuffer(output_dataset_, output_data_buf);
-        if (ret != ACL_SUCCESS) {
-            std::cerr << "添加 Output Buffer 到 Dataset 失败! ret=" << ret << std::endl;
-            return false;
-        }
     }
 
     // --- 3. 执行推理 (逻辑不变) ---
@@ -469,10 +482,17 @@ std::vector<Detection> YoloxDetector::postprocess(const PreprocessData& preproc_
                 // 获取 objectness score (channel 4)
                 float obj_score = data[4 * grid_plane_size + grid_idx];
 
+                // =========== 新增调试代码 ===========
+                // 我们只打印第一个输出头 (i=0, stride=8) 的前10个高于 0.01 的分数
+                if (i == 0 && w < 1 && obj_score >0.01) { 
+                    std::cout << "  [Debug] stride " << stride << " (h=" << h << ", w=" << w 
+                              << ") obj_score = " << obj_score << std::endl;
+                }
+                // ===================================
+
                 if (obj_score < conf_thresh_) {
                     continue; // 跳过目标置信度低的锚点
                 }
-
                 // 获取类别分数 (channels 5 to 84) 并找到最大值
                 float max_class_score = 0.0f;
                 int max_class_id = -1;
@@ -610,6 +630,11 @@ std::vector<Detection> YoloxDetector::detect(const cv::Mat& original_image) {
 
     // --- 步骤 1: 图像预处理 (CPU) ---
     PreprocessData preproc_data = this->preprocess(original_image);
+    
+    if (preproc_data.original_height == 0) {
+        std::cerr << "YoloxDetector: 预处理失败 (图像格式可能不是 CV_8UC3 BGR)" << std::endl;
+        return {}; // 返回空向量
+    }
 
     // --- 步骤 2: Ascend 推理 (NPU) ---
     if (!this->inference(preproc_data)) {

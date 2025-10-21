@@ -115,4 +115,6 @@ private:
     // Outputs
     std::vector<ModelOutput> output_buffers_;
     aclmdlDataset* output_dataset_ = nullptr;
+
+    float* nchw_host_buffer_ = nullptr; // 用于 HWC -> NCHW 转换的主机缓冲区
 };
