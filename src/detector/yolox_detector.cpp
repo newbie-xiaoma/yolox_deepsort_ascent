@@ -241,6 +241,9 @@ PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
     // 定义 ImageNet 均值和标准差 (RGB顺序)
     cv::Scalar mean = cv::Scalar(0.485, 0.456, 0.406);
     cv::Scalar std_dev = cv::Scalar(0.229, 0.224, 0.225);
+    // 去掉标准化
+    // cv::Scalar mean = cv::Scalar(0, 0, 0);
+    // cv::Scalar std_dev = cv::Scalar(1, 1, 1);
 
     cv::Mat processed_float_img; // 用于存放最终的 float32 HWC 图像
 
