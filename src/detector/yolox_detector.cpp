@@ -622,6 +622,13 @@ std::vector<Detection> YoloxDetector::postprocess(const PreprocessData& preproc_
  * @return std::vector<Detection> 检测到的目标框
  */
 std::vector<Detection> YoloxDetector::detect(const cv::Mat& original_image) {
+    // *** 修正：在所有操作之前设置当前线程的Context ***
+    aclError ret_ctx = aclrtSetCurrentContext(context_);
+    if (ret_ctx != ACL_SUCCESS) {
+        std::cerr << "YoloxDetector: detect() 内部设置Context失败! ret=" << ret_ctx << std::endl;
+        return {};
+    }
+
     if (original_image.empty()) {
         std::cerr << "YoloxDetector: 传入了空的图像" << std::endl;
         return {};

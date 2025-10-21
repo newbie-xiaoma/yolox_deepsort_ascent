@@ -95,6 +95,26 @@ bool ReidFeatureExtractor::init(const std::string& om_model_path, int device_id)
         unload();
         return false;
     }
+    // *** 新增: 永久添加 Buffer 到 Dataset (像 YOLOX 一样) ***
+    aclError ret; // 确保 ret 已定义
+    auto input_data_buf = aclCreateDataBuffer(input_buffer_, input_buffer_size_);
+    ret = aclmdlAddDatasetBuffer(input_dataset_, input_data_buf);
+    if (ret != ACL_SUCCESS || input_data_buf == nullptr) {
+        std::cerr << "[ReID ERROR] aclmdlAddDatasetBuffer input failed! ret=" << ret << std::endl;
+        if(input_data_buf) aclDestroyDataBuffer(input_data_buf);
+        unload();
+        return false;
+    }
+
+    auto output_data_buf = aclCreateDataBuffer(output_buffer_, output_buffer_size_);
+    ret = aclmdlAddDatasetBuffer(output_dataset_, output_data_buf);
+    if (ret != ACL_SUCCESS || output_data_buf == nullptr) {
+        std::cerr << "[ReID ERROR] aclmdlAddDatasetBuffer output failed! ret=" << ret << std::endl;
+        if(output_data_buf) aclDestroyDataBuffer(output_data_buf);
+        unload();
+        return false;
+    }
+    // ******************************************************
 
     is_initialized_ = true;
     std::cout << "[ReID Extractor] Ascend resources initialized successfully." << std::endl;
@@ -117,10 +137,24 @@ void ReidFeatureExtractor::unload() {
 
     // --- 销毁 Dataset 和 Buffer (如果已添加) ---
     // (注意: 我们的兼容模式下，buffer 在每次推理时添加和销毁)
-    if (input_dataset_) aclmdlDestroyDataset(input_dataset_);
-    if (output_dataset_) aclmdlDestroyDataset(output_dataset_);
-    input_dataset_ = nullptr;
-    output_dataset_ = nullptr;
+    if (input_dataset_) {
+        size_t num_buffers = aclmdlGetDatasetNumBuffers(input_dataset_);
+        for (size_t i = 0; i < num_buffers; ++i) {
+            // 从后往前获取并销毁
+            aclDestroyDataBuffer(aclmdlGetDatasetBuffer(input_dataset_, num_buffers - 1 - i));
+        }
+        aclmdlDestroyDataset(input_dataset_);
+        input_dataset_ = nullptr;
+    }
+    if (output_dataset_) {
+         size_t num_buffers = aclmdlGetDatasetNumBuffers(output_dataset_);
+        for (size_t i = 0; i < num_buffers; ++i) {
+            // 从后往前获取并销毁
+            aclDestroyDataBuffer(aclmdlGetDatasetBuffer(output_dataset_, num_buffers - 1 - i));
+        }
+        aclmdlDestroyDataset(output_dataset_);
+        output_dataset_ = nullptr;
+    }
 
     // --- 卸载模型 ---
     if (model_id_ != 0) aclmdlUnload(model_id_);
@@ -273,34 +307,6 @@ bool ReidFeatureExtractor::extract_features(const cv::Mat& frame, const std::vec
             features.emplace_back(FEATURE::Zero());
             continue;
         }
-
-        // 清空并重建 Dataset (兼容模式)
-        size_t num_input_buffers = aclmdlGetDatasetNumBuffers(input_dataset_);
-        for (size_t i = 0; i < num_input_buffers; ++i) {
-            aclDestroyDataBuffer(aclmdlGetDatasetBuffer(input_dataset_, num_input_buffers - 1 - i));
-        }
-        auto input_data_buf = aclCreateDataBuffer(input_buffer_, input_buffer_size_);
-        ret = aclmdlAddDatasetBuffer(input_dataset_, input_data_buf);
-         if (ret != ACL_SUCCESS || input_data_buf == nullptr) {
-            std::cerr << "[ReID ERROR] aclmdlAddDatasetBuffer input failed! ret=" << ret << std::endl;
-            if(input_data_buf) aclDestroyDataBuffer(input_data_buf);
-            features.emplace_back(FEATURE::Zero());
-            continue;
-        }
-
-        size_t num_output_buffers = aclmdlGetDatasetNumBuffers(output_dataset_);
-        for (size_t i = 0; i < num_output_buffers; ++i) {
-             aclDestroyDataBuffer(aclmdlGetDatasetBuffer(output_dataset_, num_output_buffers - 1 - i));
-        }
-        auto output_data_buf = aclCreateDataBuffer(output_buffer_, output_buffer_size_);
-        ret = aclmdlAddDatasetBuffer(output_dataset_, output_data_buf);
-        if (ret != ACL_SUCCESS || output_data_buf == nullptr) {
-            std::cerr << "[ReID ERROR] aclmdlAddDatasetBuffer output failed! ret=" << ret << std::endl;
-             if(output_data_buf) aclDestroyDataBuffer(output_data_buf);
-            features.emplace_back(FEATURE::Zero());
-            continue;
-        }
-
 
         // 执行模型 (Context 已设置)
         ret = aclmdlExecute(model_id_, input_dataset_, output_dataset_);
