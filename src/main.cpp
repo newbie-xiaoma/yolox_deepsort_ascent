@@ -95,11 +95,11 @@ int main() {
     // --- 2. 初始化 YOLOX 检测器 ---
     int model_width = 640;
     int model_height = 640;
-    float conf_thresh = 0.1f;
+    float conf_thresh = 0.3f;
     float nms_thresh = 0.45f;
     YoloxDetector detector(model_width, model_height, conf_thresh, nms_thresh);
 
-    std::string yolox_om_path = "../models/yolox_s.om";
+    std::string yolox_om_path = "../models/yolox_s_9.om";
     int device_id = 0; // 假设使用 0 号设备
 
     if (!detector.init(yolox_om_path, device_id)) { //
@@ -175,25 +175,27 @@ int main() {
         // (步骤 A) 获取检测结果 (YOLOX)
         std::vector<Detection> detections = detector.detect(frame); //
         
-        // (步骤 B) *** 修正：过滤 "car" (ID 2)，根据您的日志 ***
-        std::vector<Detection> car_detections;
+        // ==================================================================
+        // (步骤 B) *** 修正：过滤 "person" (ID 0) 和 "car" (ID 2) ***
+        std::vector<Detection> filtered_detections;
         for (const auto& det : detections) {
-            if (det.class_id == 2) { // 2 对应 g_classes 中的 "car"
-                car_detections.push_back(det);
+            if (det.class_id == 0 || det.class_id == 2) { // 0="person", 2="car"
+                filtered_detections.push_back(det);
             }
         }
+        // ==================================================================
 
         // (步骤 C) 更新 DeepSORT 跟踪器
         
         // 1. 定义用于接收结果的
         std::vector<TrackedObject> tracked_objects; //
 
-        // 2. 调用 3 参数版本的 update
-        tracker.update(frame, car_detections, tracked_objects); //
+        // 2. 调用 3 参数版本的 update，传入过滤后的检测
+        tracker.update(frame, filtered_detections, tracked_objects); //
 
         // (步骤 D) 
         if (frame_count % 30 == 0) { // 每 30 帧打印一次日志
-            std::cout << "  [帧 " << frame_count << "] 检测到 " << car_detections.size() 
+            std::cout << "  [帧 " << frame_count << "] 检测到 " << filtered_detections.size() 
                       << " 个目标, 活跃轨迹: " << tracked_objects.size() << " 个。" << std::endl;
         }
 

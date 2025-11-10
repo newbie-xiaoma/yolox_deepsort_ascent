@@ -54,6 +54,8 @@ bool YoloxDetector::init(const std::string& om_model_path, int device_id) {
     std::cout << "模型输入Buffer大小: " << input_buffer_size_ << " 字节" << std::endl;
 
     // 验证模型输入大小是否匹配 NCHW float32
+    // *** 修正：我们的模型输入是 float32 NCHW，但预处理是 HWC float32 [0-255] ***
+    // *** 我们将在 inference() 阶段进行 HWC -> NCHW 转换 ***
     size_t expected_nchw_size = 1 * 3 * model_height_ * model_width_ * sizeof(float);
     if (input_buffer_size_ != expected_nchw_size) {
         std::cerr << "警告: 模型期望输入大小 (" << input_buffer_size_
@@ -77,27 +79,24 @@ bool YoloxDetector::init(const std::string& om_model_path, int device_id) {
     std::cout << "模型输出数量: " << output_num << std::endl;
     output_buffers_.resize(output_num);
 
-    // 检查输出数量是否与 strides 匹配
-    if (output_num != strides_.size()) {
-        std::cerr << "错误: 模型输出数量 (" << output_num << ") 与 strides 数量 (" << strides_.size() << ") 不匹配" << std::endl;
+    // ==================================================================
+    // *** 修正: 检查 3 (Reg, Obj, Cls) * 3 (strides) = 9 个输出 ***
+    if (output_num != strides_.size() * 3) {
+        std::cerr << "错误: 模型输出数量 (" << output_num << ") 与 3 * strides 数量 (" << strides_.size() * 3 << ") 不匹配" << std::endl;
         return false;
     }
+    // ==================================================================
 
     for (size_t i = 0; i < output_num; ++i) {
         auto& out = output_buffers_[i];
         out.size = aclmdlGetOutputSizeByIndex(model_desc_, i);
         std::cout << "  输出 " << i << " Buffer大小: " << out.size << " 字节" << std::endl;
 
-        // 验证输出大小 (NCHW format: [1, 85, H, W])
-        int grid_h = model_height_ / strides_[i];
-        int grid_w = model_width_ / strides_[i];
-        size_t expected_size = 1 * num_outputs_per_anchor_ * grid_h * grid_w * sizeof(float);
-
-        if (out.size != expected_size) {
-            std::cerr << "错误: 输出 " << i << " 大小 (" << out.size
-                      << ") 与预期 NCHW 大小 (" << expected_size << ") 不匹配" << std::endl;
-            return false;
-        }
+        // ==================================================================
+        // *** 修正: 移除错误的输出大小验证 ***
+        // (Python 脚本 确认了模型是 9-output NHWC 格式,
+        //  C++ 中原有的 NCHW [1, 85, H, W] 验证是错误的，因此删除)
+        // ==================================================================
 
         // 7. 分配输出内存 (Device侧 和 Host侧 Pinned Memory)
         ACL_CHECK(aclrtMalloc(&out.device_buffer, out.size, ACL_MEM_MALLOC_HUGE_FIRST), "分配设备输出内存失败");
@@ -135,7 +134,6 @@ bool YoloxDetector::init(const std::string& om_model_path, int device_id) {
     std::cout << "YoloxDetector: Ascend资源初始化成功" << std::endl;
     return true;
 }
-
 /**
  * @brief 释放所有Ascend资源
  */
@@ -212,7 +210,7 @@ void YoloxDetector::unload_model() {
 }
 
 
-// --- 预处理函数 (*** 重新加入归一化和标准化 ***) ---
+// --- 预处理函数 (*** 修正：移除归一化和标准化 ***) ---
 PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
 
     if (original_image.type() != CV_8UC3) {
@@ -238,24 +236,22 @@ PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
     result.original_width = img_width;
     result.original_height = img_height;
 
-    // 定义 ImageNet 均值和标准差 (RGB顺序)
-    cv::Scalar mean = cv::Scalar(0.485, 0.456, 0.406);
-    cv::Scalar std_dev = cv::Scalar(0.229, 0.224, 0.225);
-    // 去掉标准化
-    // cv::Scalar mean = cv::Scalar(0, 0, 0);
-    // cv::Scalar std_dev = cv::Scalar(1, 1, 1);
+    // *** Python 脚本 中没有使用均值和标准差，注释掉 ***
+    // cv::Scalar mean = cv::Scalar(0.485, 0.456, 0.406);
+    // cv::Scalar std_dev = cv::Scalar(0.229, 0.224, 0.225);
 
     cv::Mat processed_float_img; // 用于存放最终的 float32 HWC 图像
 
     if (img_width == model_width_ && img_height == model_height_) {
         // --- 情况一：尺寸匹配 ---
-        // Step 4: 转 Float32, 除以 255, 减均值, 除以标准差
-        cv::Mat temp_float;
-        img.convertTo(temp_float, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
-        cv::subtract(temp_float, mean, temp_float);      // 减均值 (每个通道)
-        cv::divide(temp_float, std_dev, processed_float_img); // 除以标准差 (每个通道)
-        // Step 4: 仅转 Float32, 除以 255
-        // img.convertTo(processed_float_img, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
+        // Step 4: 转 Float32
+        
+        // ==================================================================
+        // *** 修正: 只转换类型为 float32, 不归一化/标准化 ***
+        // (匹配 python 中的 .astype(np.float32))
+        img.convertTo(processed_float_img, CV_32FC3); 
+        // ==================================================================
+        
         result.scale = 1.0f;
         result.x_offset = 0;
         result.y_offset = 0;
@@ -277,13 +273,13 @@ PreprocessData YoloxDetector::preprocess(const cv::Mat& original_image) {
         result.y_offset = (model_height_ - new_h) / 2;
         resized_img.copyTo(letterbox_img(cv::Rect(result.x_offset, result.y_offset, new_w, new_h)));
 
-        // Step 4: 转 Float32, 除以 255, 减均值, 除以标准差
-        cv::Mat temp_float;
-        letterbox_img.convertTo(temp_float, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
-        cv::subtract(temp_float, mean, temp_float);                 // 减均值
-        cv::divide(temp_float, std_dev, processed_float_img);    // 除以标准差
-        // Step 4: 仅转 Float32, 除以 255
-        // letterbox_img.convertTo(processed_float_img, CV_32FC3, 1.0 / 255.0); // 转 Float32 并范围到 [0, 1]
+        // Step 4: 转 Float32
+        
+        // ==================================================================
+        // *** 修正: 只转换类型为 float32, 不归一化/标准化 ***
+        // (匹配 python 中的 .astype(np.float32))
+        letterbox_img.convertTo(processed_float_img, CV_32FC3);
+        // ==================================================================
     }
 
     // Step 5 (部分): 格式仍为 HWC (由 cv::Mat 隐式表示)
@@ -452,55 +448,57 @@ namespace { // 使用匿名命名空间限制函数作用域
 
 
 /**
- * @brief 执行后处理 (*** 重写解码以适配 NCHW 输出 ***)
+ * @brief 执行后处理 (*** 重写解码以适配 9-output NHWC ***)
  */
 std::vector<Detection> YoloxDetector::postprocess(const PreprocessData& preproc_data) {
-    std::cout << "YoloxDetector: 开始后处理 (NCHW 输出解码)..." << std::endl;
+    std::cout << "YoloxDetector: 开始后处理 (9-output NHWC 解码)..." << std::endl;
 
     std::vector<float> filterBoxes;   // 存储解码后的 [x, y, w, h]
     std::vector<float> objProbs;      // 存储解码后的最终分数
     std::vector<int> classIds;        // 存储解码后的类别 ID
     int validCount = 0;               // 有效框的数量
 
-    // --- 1. 解码 (*** 修正: 按照 NCHW [1, 85, H, W] 格式访问 ***) ---
-    for (size_t i = 0; i < output_buffers_.size(); ++i) { // 遍历三个输出头
-        auto& out = output_buffers_[i];
+    // --- 1. 解码 (*** 修正: 按照 9-output NHWC [1, H, W, C] 格式访问 ***) ---
+    for (size_t i = 0; i < strides_.size(); ++i) { // 遍历三个输出头 (i=0, 1, 2)
+        
         int stride = strides_[i];
         int grid_h = model_height_ / stride;
         int grid_w = model_width_ / stride;
-        int grid_plane_size = grid_h * grid_w; // H * W
+        
+        // 获取对应三个输出的指针 (Reg, Obj, Cls)
+        float* reg_data = static_cast<float*>(output_buffers_[i * 3 + 0].host_buffer);
+        float* obj_data = static_cast<float*>(output_buffers_[i * 3 + 1].host_buffer);
+        float* cls_data = static_cast<float*>(output_buffers_[i * 3 + 2].host_buffer);
 
-        float* data = static_cast<float*>(out.host_buffer); // 指向当前输出头的连续内存
-
-        // NCHW 内存布局: [c0plane, c1plane, ..., c84plane]
-        // 其中 c0plane = [h0w0, h0w1, ..., h(H-1)w(W-1)]
-        // c0-c3: box coords (cx_grid, cy_grid, w_grid, h_grid)
-        // c4: objectness score
-        // c5-c84: class scores
+        // 调试日志 (可选)
+        // std::cout << "  [Debug] 处理 Stride " << stride << " (Grid: " << grid_h << "x" << grid_w << ")" << std::endl;
 
         for (int h = 0; h < grid_h; ++h) {
             for (int w = 0; w < grid_w; ++w) {
-                int grid_idx = h * grid_w + w; // 当前 grid 在 H*W 平面内的索引
+                
+                // 计算当前 grid 在 NHWC 展平后的一维索引
+                // (h * grid_w + w) 是 2D 索引
+                int grid_idx_base = (h * grid_w + w);
 
-                // 获取 objectness score (channel 4)
-                float obj_score = data[4 * grid_plane_size + grid_idx];
-
-                // =========== 新增调试代码 ===========
-                // 我们只打印第一个输出头 (i=0, stride=8) 的前10个高于 0.01 的分数
-                if (i == 0 && w < 1 && obj_score >0.01) { 
-                    std::cout << "  [Debug] stride " << stride << " (h=" << h << ", w=" << w 
-                              << ") obj_score = " << obj_score << std::endl;
-                }
-                // ===================================
+                // --- 1. 获取 Objectness Score (通道 1) ---
+                // NHWC 索引: [h, w, 0]
+                float obj_score = obj_data[grid_idx_base]; // obj_data[grid_idx_base * 1 + 0]
+                obj_score = 1.0f / (1.0f + std::exp(-obj_score)); // Sigmoid
 
                 if (obj_score < conf_thresh_) {
                     continue; // 跳过目标置信度低的锚点
                 }
-                // 获取类别分数 (channels 5 to 84) 并找到最大值
+
+                // --- 2. 获取 Class Scores (通道 80) ---
+                // NHWC 索引: [h, w, c]
+                int cls_idx_base = grid_idx_base * num_classes_; // 偏移到 [h, w, 0]
                 float max_class_score = 0.0f;
                 int max_class_id = -1;
+
                 for (int c = 0; c < num_classes_; ++c) {
-                    float class_score = data[(5 + c) * grid_plane_size + grid_idx];
+                    float class_score = cls_data[cls_idx_base + c];
+                    class_score = 1.0f / (1.0f + std::exp(-class_score)); // Sigmoid
+                    
                     if (class_score > max_class_score) {
                         max_class_score = class_score;
                         max_class_id = c;
@@ -512,22 +510,24 @@ std::vector<Detection> YoloxDetector::postprocess(const PreprocessData& preproc_
                     continue; // 跳过最终置信度低的锚点
                 }
 
-                // 获取坐标 (channels 0 to 3)
-                float cx_grid = data[0 * grid_plane_size + grid_idx];
-                float cy_grid = data[1 * grid_plane_size + grid_idx];
-                float w_grid  = data[2 * grid_plane_size + grid_idx];
-                float h_grid  = data[3 * grid_plane_size + grid_idx];
+                // --- 3. 获取坐标 (通道 4) ---
+                // NHWC 索引: [h, w, 0..3]
+                int box_idx_base = grid_idx_base * 4; // 偏移到 [h, w, 0]
+                float cx_grid = reg_data[box_idx_base + 0];
+                float cy_grid = reg_data[box_idx_base + 1];
+                float w_grid  = reg_data[box_idx_base + 2];
+                float h_grid  = reg_data[box_idx_base + 3];
 
-                // 解码坐标 (与之前相同)
-                float cx = (cx_grid + w) * stride;
-                float cy = (cy_grid + h) * stride;
+                // 解码坐标 (与 Python 脚本一致)
+                float cx = (cx_grid + w) * stride; // (pred + grid_col) * stride
+                float cy = (cy_grid + h) * stride; // (pred + grid_row) * stride
                 float box_w = std::exp(w_grid) * stride;
                 float box_h = std::exp(h_grid) * stride;
 
                 float box_x = cx - box_w / 2.0f; // 左上角 x
                 float box_y = cy - box_h / 2.0f; // 左上角 y
 
-                // 存储解码结果
+                // 存储解码结果 (NMS 需要 [x, y, w, h] 格式)
                 objProbs.push_back(final_score);
                 classIds.push_back(max_class_id);
                 filterBoxes.push_back(box_x);
@@ -541,6 +541,7 @@ std::vector<Detection> YoloxDetector::postprocess(const PreprocessData& preproc_
     std::cout << "解码完毕，共找到 " << validCount << " 个候选框。" << std::endl;
 
     // --- 2. NMS (逻辑不变, 使用 object_detector.cpp 的辅助函数) ---
+    // (这部分代码 (Lines 492-585) 不需要修改，因为它依赖于 filterBoxes, objProbs, classIds)
     std::vector<Detection> final_detections;
     if (validCount <= 0) {
         return final_detections; // 返回空向量
@@ -562,7 +563,7 @@ std::vector<Detection> YoloxDetector::postprocess(const PreprocessData& preproc_
         nms_filter(validCount, filterBoxes, classIds, indexArray, c, nms_thresh_);
     }
 
-    // --- 3. 结果整理与坐标反算 (逻辑不变, 使用 object_detector.cpp 的辅助函数) ---
+    // --- 3. 结果整理与坐标反算 (逻辑不变) ---
     int result_count = 0;
     for (int i = 0; i < validCount; ++i) {
         if (indexArray[i] == -1) {

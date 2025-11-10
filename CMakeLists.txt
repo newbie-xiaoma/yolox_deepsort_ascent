@@ -30,7 +30,8 @@ set(PROJECT_INCLUDES ${PROJECT_SOURCE_DIR}/includes)
 
 # --- 5. 添加可执行文件 ---
 add_executable(run_test
-    src/main.cpp
+    src/test_val.cpp
+    #src/main.cpp
     ${DETECTOR_SOURCES}
     ${TRACKER_SOURCES}
     ${UTILS_SOURCES}
@@ -49,6 +50,7 @@ target_link_libraries(run_test PRIVATE
     ${OpenCV_LIBS}
     ${ACL_LIB}
     Eigen3::Eigen
+    stdc++fs
 )
 
 # --- 8. 设置可执行文件输出目录 ---

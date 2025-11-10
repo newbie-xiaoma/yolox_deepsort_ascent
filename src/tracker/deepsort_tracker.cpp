@@ -72,10 +72,16 @@ void DeepSortTracker::update(const cv::Mat& frame, const std::vector<Detection>&
         return;
     }
 
+    // 'detections' (来自 YOLOX) 是 std::vector<Detection>
+    // 'current_detections' 只是一个拷贝
     std::vector<Detection> current_detections = detections;
     std::vector<FEATURE> features;
+    
+    // --- 1. 提取 ReID 特征 ---
     bool features_extracted = !current_detections.empty() && reid_extractor_->extract_features(frame, current_detections, features);
 
+    // --- 2. 将 std::vector<Detection> 转换为内部用的 DETECTIONS ---
+    // (注意: 这一步丢失了 class_id，我们必须在后面引用 current_detections)
     DETECTIONS detection_rows;
     detection_rows.reserve(current_detections.size());
     for(size_t i = 0; i < current_detections.size(); ++i) {
@@ -93,26 +99,59 @@ void DeepSortTracker::update(const cv::Mat& frame, const std::vector<Detection>&
         detection_rows.push_back(row);
     }
 
+    // --- 3. 预测所有轨迹 ---
     for (auto& track : tracks_) {
         track.predict(kf_.get());
     }
 
+    // --- 4. 匹配 ---
     TRACKER_MATCHD match_result;
     _match(detection_rows, match_result);
 
+    // --- 5. 更新匹配到的轨迹 ---
     for (const auto& match : match_result.matches) {
-        tracks_[match.first].update(kf_.get(), detection_rows[match.second]);
+        int track_idx = match.first;
+        int det_idx = match.second;
+
+        // ==================================================================
+        // *** 修正 1: 使用正确的 update 重载来传递类别信息 ***
+        // 
+        // 匹配 `Track::update(kf, detection_row, clsconf)`
+        // 我们从 'current_detections' (原始输入) 中获取 class_id
+        int class_id = current_detections[det_idx].class_id;
+        float confidence = detection_rows[det_idx].confidence;
+        CLSCONF cls = { class_id, confidence };
+
+        // 调用更新了类别信息的 update
+        tracks_[track_idx].update(kf_.get(), detection_rows[det_idx], cls);
+        // ==================================================================
     }
+
+    // --- 6. 更新未匹配的轨迹 (标记为丢失) ---
     for (const auto& track_idx : match_result.unmatched_tracks) {
         tracks_[track_idx].mark_missed();
     }
+
+    // --- 7. 为未匹配的检测创建新轨迹 ---
     for (const auto& det_idx : match_result.unmatched_detections) {
-        CLSCONF cls = { -1, detection_rows[det_idx].confidence };
+        
+        // ==================================================================
+        // *** 修正 2: 在创建新轨迹时传递正确的 class_id ***
+        // 
+        // 修复了原来硬编码 class_id = -1 的 bug
+        // 我们从 'current_detections' (原始输入) 中获取 class_id
+        int class_id = current_detections[det_idx].class_id;
+        float confidence = detection_rows[det_idx].confidence;
+        CLSCONF cls = { class_id, confidence };
+        
         _initiate_track(detection_rows[det_idx], cls);
+        // ==================================================================
     }
 
+    // --- 8. 移除已删除的轨迹 ---
     tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [](const Track& t){ return t.is_deleted(); }), tracks_.end());
 
+    // --- 9. 更新特征库 ---
     std::vector<TRACKER_DATA> tid_feats;
     std::vector<int> active_track_ids;
     for (const auto& track : tracks_) {
@@ -123,25 +162,28 @@ void DeepSortTracker::update(const cv::Mat& frame, const std::vector<Detection>&
     }
     metric_->partial_fit(tid_feats, active_track_ids);
 
+    // --- 10. 填充最终输出 (tracked_objects) ---
     tracked_objects.clear();
 
-    // *** 添加调试日志 (1/3) ***
-    if (!tracks_.empty()) {
-        std::cout << "  [Debug Tracker] 开始填充 tracked_objects。当前共有 " << tracks_.size() << " 个轨迹。" << std::endl;
-    }
+    // (调试日志)
+    // if (!tracks_.empty()) {
+    //     std::cout << "  [Debug Tracker] 开始填充 tracked_objects。当前共有 " << tracks_.size() << " 个轨迹。" << std::endl;
+    // }
 
     for (const auto& track : tracks_) {
-
-        // *** 添加调试日志 (2/3) ***
-        std::cout << "    [Debug Track ID: " << track.track_id << "] "
-                  << "状态: " << static_cast<int>(track.state) 
-                  << ", is_deleted(): " << (track.is_deleted() ? "true" : "false")
-                  << ", time_since_update: " << track.time_since_update
-                  << std::endl;
-
+        // (调试日志)
+        // std::cout << "    [Debug Track ID: " << track.track_id << "] "
+        //           << "状态: " << static_cast<int>(track.state) 
+        //           << ", is_deleted(): " << (track.is_deleted() ? "true" : "false")
+        //           << ", time_since_update: " << track.time_since_update
+        //           << std::endl;
+        
+        // (保持不变：输出确认的或暂定的、且刚刚更新的轨迹)
         if ( !track.is_deleted() && track.time_since_update == 0) {
-            // *** 添加调试日志 (3/3) ***
-            std::cout << "      >> 符合条件! 添加到 tracked_objects." << std::endl;
+            
+            // (调试日志)
+            // std::cout << "      >> 符合条件! 添加到 tracked_objects." << std::endl;
+            
             TrackedObject obj;
             DETECTBOX tlwh_box = track.to_tlwh();
             obj.left = static_cast<int>(tlwh_box(0));
@@ -149,8 +191,11 @@ void DeepSortTracker::update(const cv::Mat& frame, const std::vector<Detection>&
             obj.right = static_cast<int>(tlwh_box(0) + tlwh_box(2));
             obj.bottom = static_cast<int>(tlwh_box(1) + tlwh_box(3));
             obj.track_id = track.track_id;
+            
+            // *** 这里的 track.cls 现在是正确的 (来自修正 1 和 2) ***
             obj.class_id = track.cls;
             obj.prob = track.conf;
+            
             tracked_objects.push_back(obj);
         }
     }
