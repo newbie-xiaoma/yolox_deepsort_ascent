@@ -30,8 +30,8 @@ set(PROJECT_INCLUDES ${PROJECT_SOURCE_DIR}/includes)
 
 # --- 5. 添加可执行文件 ---
 add_executable(run_test
-    src/test_val.cpp
-    #src/main.cpp
+    #src/test_val.cpp
+    src/main.cpp
     ${DETECTOR_SOURCES}
     ${TRACKER_SOURCES}
     ${UTILS_SOURCES}

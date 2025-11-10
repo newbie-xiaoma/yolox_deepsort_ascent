@@ -30,11 +30,11 @@ namespace fs = std::filesystem;
 int main() {
     // --- 1. 配置 (!!!) 请务必修改为你的 Linux 路径 (!!!) --------------------
     // 你的 .om 模型路径
-    std::string yolox_om_path = "../models/yolox_s_9.om"; 
+    std::string yolox_om_path = "../models/yolox_s_9_quant.om"; 
     // 你的验证集图片 (e.g., .jpg) 所在的目录
     std::string images_dir = "../valdataset/images/val2017"; // 假设路径
     // 用于存放 OM 检测结果 .txt 文件的目录 (脚本会自动创建)
-    std::string output_dir = "../mAP/input/detections-om";
+    std::string output_dir = "../mAP/input/detections-om-quant";
     // -------------------------------------------------------------------------
     
     // (*** 假设你已在 yolox_detector.h 中定义了 ACL_CHECK ***)

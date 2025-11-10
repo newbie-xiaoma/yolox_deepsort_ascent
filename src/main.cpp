@@ -98,8 +98,7 @@ int main() {
     float conf_thresh = 0.3f;
     float nms_thresh = 0.45f;
     YoloxDetector detector(model_width, model_height, conf_thresh, nms_thresh);
-
-    std::string yolox_om_path = "../models/yolox_s_9.om";
+    std::string yolox_om_path = "../models/yolox_s_9_quant.om";
     int device_id = 0; // 假设使用 0 号设备
 
     if (!detector.init(yolox_om_path, device_id)) { //
@@ -222,6 +221,6 @@ int main() {
     // --- 8. 全局ACL销毁 ---
     aclFinalize();
     std::cout << "ACL 全局销毁成功" << std::endl;
-
+    std::cout << "使用量化模型yolox_s_9_quant.om" << std::endl;
     return 0;
 }
