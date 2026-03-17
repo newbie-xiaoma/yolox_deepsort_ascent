@@ -1,7 +1,8 @@
 #include <iostream>
 #include <string>
 #include <vector>
-#include <map> // 用于绘图时的颜色映射
+#include <map>
+#include <chrono> // *** 1. 添加 C++ 计时库 ***
 
 // OpenCV
 #include <opencv2/highgui.hpp>
@@ -17,10 +18,10 @@
 
 // DeepSORT 跟踪器
 #include "tracker/deepsort_tracker.h" //
-#include "common/package.h"       // 包含 TrackedObject 结构体
+#include "common/package.h"       //
 
 
-// COCO 类别名称
+// COCO 类别名称 (保持不变)
 static std::vector<std::string> g_classes = {
     "person", "bicycle", "car", "motorbike ", "aeroplane ", "bus ", "train", "truck ", "boat", "traffic light",
     "fire hydrant", "stop sign ", "parking meter", "bench", "bird", "cat", "dog ", "horse ", "sheep", "cow", "elephant",
@@ -28,56 +29,39 @@ static std::vector<std::string> g_classes = {
     "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife ",
     "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza ", "donut", "cake", "chair", "sofa",
     "pottedplant", "bed", "diningtable", "toilet ", "tvmonitor", "laptop	", "mouse	", "remote ", "keyboard ", "cell phone", "microwave ",
-    "oven ", "toaster", "sink", "refrigerator ", "book", "clock", "vase", "scissors ", "teddy bear ", "hair drier", "toothbrush "};
+    "oven ", "toaster", "sink", "refrigerator ", "book", "clock", "vase", "scissors ", "teddy bear ", "hair drier", "toothbrush "}; //
 
-// *** 修正：绘图函数，使其能够绘制 TrackedObject ***
+// draw_tracks 函数 (保持不变)
 void draw_tracks(cv::Mat& image, const std::vector<TrackedObject>& tracks) {
+    // ... (你现有的 draw_tracks 函数代码保持不变) ...
     if (tracks.empty()) {
         return;
     }
-
-    // 为不同 Track ID 生成随机但固定的颜色
     static std::map<int, cv::Scalar> track_colors;
-
     for (const auto& track : tracks) {
-        int track_id = track.track_id; //
-
-        // 获取或生成颜色
+        int track_id = track.track_id; 
         if (track_colors.find(track_id) == track_colors.end()) {
             cv::RNG rng(track_id);
             track_colors[track_id] = cv::Scalar(rng.uniform(0, 255), rng.uniform(0, 255), rng.uniform(0, 255));
         }
         cv::Scalar color = track_colors[track_id];
-
-        // *** 修正：使用 left, top, right, bottom 成员 ***
         cv::Point pt1(track.left, track.top);
         cv::Point pt2(track.right, track.bottom);
         int thickness = 2;
-
-        // 绘制矩形框
         cv::rectangle(image, pt1, pt2, color, thickness);
-
-        // 构建标签文本 (ID + 类别)
         std::string label = "ID: " + std::to_string(track_id);
-        
-        // (TrackedObject 包含 class_id)
         if (track.class_id >= 0 && track.class_id < g_classes.size()) {
              label = g_classes[track.class_id] + " " + label;
         }
-        
-        // 计算文本放置位置
         int baseline = 0;
         cv::Size label_size = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
         cv::Point text_origin = cv::Point(pt1.x, pt1.y - label_size.height - baseline);
         if (text_origin.y < 0) {
             text_origin.y = pt1.y + thickness + label_size.height; 
         }
-
-        // 绘制文本背景
         cv::rectangle(image, text_origin + cv::Point(0, baseline),
                       text_origin + cv::Point(label_size.width, -label_size.height),
                       color, cv::FILLED);
-        // 绘制文本
         cv::putText(image, label, text_origin, cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255,255,255), 1, cv::LINE_AA);
     }
 }
@@ -92,35 +76,44 @@ int main() {
     }
     std::cout << "ACL 全局初始化成功" << std::endl;
 
-    // --- 2. 初始化 YOLOX 检测器 ---
+    // ==================================================================
+    // *** 2. 添加模型切换开关 ***
+    // (改为 true 来测试量化模型, 改为 false 来测试 FP32 模型)
+    const bool USE_QUANTIZED_MODEL = true; 
+    // ==================================================================
+    
+    std::cout << "--- 测试配置 ---" << std::endl;
+    std::cout << "使用量化模型 (INT8): " << (USE_QUANTIZED_MODEL ? "是" : "否") << std::endl;
+
+    // --- 3. 初始化 YOLOX 检测器 ---
     int model_width = 640;
     int model_height = 640;
     float conf_thresh = 0.3f;
     float nms_thresh = 0.45f;
     YoloxDetector detector(model_width, model_height, conf_thresh, nms_thresh);
-    std::string yolox_om_path = "../models/yolox_s_9_quant.om";
-    int device_id = 0; // 假设使用 0 号设备
+    
+    // *** 路径会根据上面的开关自动选择 ***
+    std::string yolox_om_path = USE_QUANTIZED_MODEL ? 
+                                "../models/yolox_s_9_quant.om" : 
+                                "../models/yolox_s_9.om";
+    int device_id = 0; 
 
-    if (!detector.init(yolox_om_path, device_id)) { //
+    if (!detector.init(yolox_om_path, device_id)) { 
         std::cerr << "YOLOX 检测器初始化失败 (检查路径: " << yolox_om_path << ")" << std::endl;
         aclFinalize();
         return -1;
     }
-    std::cout << "YOLOX 检测器初始化成功。" << std::endl;
+    std::cout << "YOLOX 检测器 (" << yolox_om_path << ") 初始化成功。" << std::endl;
 
 
-    // --- 3. 初始化 DeepSORT 跟踪器 ---
-    std::string reid_om_path = "../models/osnet_x0_25.om"; // 假设 Re-ID 模型路径
-    
-    // DeepSORT 超参数
+    // --- 4. 初始化 DeepSORT 跟踪器 ---
+    std::string reid_om_path = "../models/osnet_x0_25_quant.om"; 
     float max_cosine_distance = 0.2f;
     int nn_budget = 100;
     float max_iou_distance = 0.7f;
     int max_age = 30;
     int n_init = 3;
     
-    // *** 修正：使用 7 个参数的构造函数 ***
-    // (这修复了 'no matching function' 错误)
     DeepSortTracker tracker(
         reid_om_path,
         max_cosine_distance, 
@@ -128,13 +121,13 @@ int main() {
         max_iou_distance, 
         max_age, 
         n_init,
-        device_id // 传入设备ID
-    );
+        device_id 
+    ); //
     std::cout << "DeepSORT 跟踪器初始化成功。" << std::endl;
 
 
-    // --- 4. 打开视频文件 ---
-    std::string video_path = "../data/videos/test.mp4";
+    // --- 5. 打开视频文件 ---
+    std::string video_path = "../data/videos/test.mp4"; //
     cv::VideoCapture cap(video_path);
     if (!cap.isOpened()) {
         std::cerr << "错误: 无法打开视频文件: " << video_path << std::endl;
@@ -143,11 +136,11 @@ int main() {
     }
     std::cout << "测试视频打开成功: " << video_path << std::endl;
 
-    // --- 5. 创建视频写入器 ---
+    // --- 6. 创建视频写入器 ---
     int frame_width = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
     int frame_height = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
     double fps = cap.get(cv::CAP_PROP_FPS);
-    std::string output_video_path = "tracking_result.mp4";
+    std::string output_video_path = USE_QUANTIZED_MODEL ? "tracking_result_quant.mp4" : "tracking_result_fp32.mp4";
     cv::VideoWriter writer(output_video_path, cv::VideoWriter::fourcc('m', 'p', '4', 'v'), fps, cv::Size(frame_width, frame_height));
 
     if (!writer.isOpened()) {
@@ -159,68 +152,93 @@ int main() {
     std::cout << "视频写入器创建成功，将保存到: " << output_video_path << std::endl;
 
 
-    // --- 6. 循环处理视频帧 ---
+    // --- 7. 循环处理视频帧 (添加计时) ---
     cv::Mat frame;
     int frame_count = 0;
+    double total_detection_time_ms = 0.0;
+    double total_tracking_time_ms = 0.0;
+    
     std::cout << "开始处理视频帧..." << std::endl;
+    auto loop_start_time = std::chrono::high_resolution_clock::now(); // 记录总开始时间
 
     while (true) {
-        cap >> frame; // 读取一帧
+        cap >> frame; //
         if (frame.empty()) {
             std::cout << "视频处理完成 (读取到空帧)。" << std::endl;
             break;
         }
 
-        // (步骤 A) 获取检测结果 (YOLOX)
+        // (步骤 A) 检测并计时
+        auto detect_start = std::chrono::high_resolution_clock::now();
         std::vector<Detection> detections = detector.detect(frame); //
+        auto detect_end = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double, std::milli> detect_duration = detect_end - detect_start;
+        total_detection_time_ms += detect_duration.count();
         
-        // ==================================================================
-        // (步骤 B) *** 修正：过滤 "person" (ID 0) 和 "car" (ID 2) ***
+        // (步骤 B) 过滤
         std::vector<Detection> filtered_detections;
         for (const auto& det : detections) {
             if (det.class_id == 0 || det.class_id == 2) { // 0="person", 2="car"
                 filtered_detections.push_back(det);
             }
         }
-        // ==================================================================
 
-        // (步骤 C) 更新 DeepSORT 跟踪器
-        
-        // 1. 定义用于接收结果的
-        std::vector<TrackedObject> tracked_objects; //
-
-        // 2. 调用 3 参数版本的 update，传入过滤后的检测
+        // (步骤 C) 跟踪并计时
+        std::vector<TrackedObject> tracked_objects;
+        auto track_start = std::chrono::high_resolution_clock::now();
         tracker.update(frame, filtered_detections, tracked_objects); //
+        auto track_end = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double, std::milli> track_duration = track_end - track_start;
+        total_tracking_time_ms += track_duration.count();
 
-        // (步骤 D) 
-        if (frame_count % 30 == 0) { // 每 30 帧打印一次日志
+        // (步骤 D) 日志
+        if (frame_count % 30 == 0) { 
             std::cout << "  [帧 " << frame_count << "] 检测到 " << filtered_detections.size() 
-                      << " 个目标, 活跃轨迹: " << tracked_objects.size() << " 个。" << std::endl;
+                      << " 个目标, 活跃轨迹: " << tracked_objects.size() << " 个。"
+                      << " (YOLOX: " << detect_duration.count() << " ms, "
+                      << " DeepSORT: " << track_duration.count() << " ms)" << std::endl;
         }
 
-        // (步骤 E) 在当前帧上绘制跟踪结果
-        draw_tracks(frame, tracked_objects); // 传入 tracked_objects
+        // (步骤 E) 绘制
+        draw_tracks(frame, tracked_objects); 
 
-        // (步骤 F) 将处理后的帧写入输出视频
+        // (步骤 F) 写入
         writer.write(frame);
 
         frame_count++;
     }
-
+    
+    auto loop_end_time = std::chrono::high_resolution_clock::now(); // 记录总结束时间
     std::cout << "========================================" << std::endl;
     std::cout << "视频处理结束，总共处理了 " << frame_count << " 帧。" << std::endl;
     std::cout << "结果已保存到: " << output_video_path << std::endl;
+    
+
+    // --- 8. 计算并打印性能指标 ---
+    std::chrono::duration<double> total_duration_sec = loop_end_time - loop_start_time;
+    double avg_fps_total = (frame_count > 0) ? (frame_count / total_duration_sec.count()) : 0;
+    double avg_detect_time_ms = (frame_count > 0) ? (total_detection_time_ms / frame_count) : 0;
+    double avg_track_time_ms = (frame_count > 0) ? (total_tracking_time_ms / frame_count) : 0;
+    
+    std::cout << "========================================" << std::endl;
+    std::cout << "--- 性能评估 (" << (USE_QUANTIZED_MODEL ? "INT8 - 量化" : "FP32 - 未量化") << ") ---" << std::endl;
+    std::cout << "总处理帧数: " << frame_count << " 帧" << std::endl;
+    std::cout << "总耗时: " << total_duration_sec.count() << " 秒" << std::endl;
+    std::cout << "平均总吞吐率 (FPS): " << avg_fps_total << std::endl;
+    std::cout << "-----------------------------------" << std::endl;
+    std::cout << "平均YOLOX检测耗时: " << avg_detect_time_ms << " 毫秒/帧" << std::endl;
+    std::cout << "使用量化ReID模型" << std :: endl;
+    std::cout << "平均DeepSORT跟踪耗时: " << avg_track_time_ms << " 毫秒/帧" << std::endl;
+    std::cout << "平均总AI处理耗时: " << (avg_detect_time_ms + avg_track_time_ms) << " 毫秒/帧" << std::endl;
     std::cout << "========================================" << std::endl;
 
 
-    // --- 7. 释放资源 ---
-    cap.release();
-    writer.release();
-    // YOLOX 和 Tracker 的析构函数会自动释放资源
+    // --- 9. 释放资源 ---
+    cap.release(); //
+    writer.release(); //
 
-    // --- 8. 全局ACL销毁 ---
-    aclFinalize();
+    // --- 10. 全局ACL销毁 ---
+    aclFinalize(); //
     std::cout << "ACL 全局销毁成功" << std::endl;
-    std::cout << "使用量化模型yolox_s_9_quant.om" << std::endl;
-    return 0;
+    return 0; //
 }

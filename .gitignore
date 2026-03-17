@@ -16,3 +16,5 @@ run/
 valdataset/
 #忽略mAP目录
 mAP/
+#忽略logs目录
+amct_log/
